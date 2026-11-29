@@ -396,6 +396,14 @@ agentcubicle gateway start
 agentcubicle gateway status
 ```
 
+### `host`
+
+`host forget NAME` forgets the host key the SSH gateway learned for host `NAME` (one using `hostkey=accept-new` or `hostkey=warn`), typically after reinstalling the machine; the next connection learns the new key. It applies at once, without restarting the gateway, and works without a container engine. For a `hostkey=pin` host it refuses and says to edit the pinned `~/.config/agentcubicle/ssh/known_hosts` instead, since that is where its key comes from.
+
+```sh
+agentcubicle host forget xcp1
+```
+
 ### `share`
 
 Manage named shares: plain host directories that you enable for a container with `--share` (see [Sharing files between containers](#sharing-files-between-containers)). Works without a container engine installed.

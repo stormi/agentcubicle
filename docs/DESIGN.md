@@ -1104,6 +1104,11 @@ Each `hosts` line names one of four modes; there is no default, so `warn` or
   window for the key to change between the two. Either way the first contact
   is trust on first use, and the signature the gateway sends is bound to
   that connection, so an impostor cannot reuse it.)
+  `agentcubicle host forget NAME` removes a host's learned key. It only
+  edits that file, so it runs before engine detection like `share`; it
+  rewrites the file atomically under the same `known_hosts.lock` as the
+  gateway, which reads the file on each connection, so it applies at once.
+  For a `pin` host it refuses and points at the pinned `known_hosts`.
 - **`pin`**: the key is given in the config's `known_hosts`, by name; any
   other refuses, with a message that says `host forget` would not help.
 - **`warn`**: for machines reinstalled so often that `accept-new` would block

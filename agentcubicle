@@ -9,6 +9,7 @@
 #   agentcubicle setup [--clear] [--claude]               # Build base image; --claude adds Claude Code
 #   agentcubicle setup --gateway [--gateway-dir DIR]      # Also build the SSH gateway image
 #   agentcubicle gateway <start|stop|restart|status>      # Run the SSH gateway agents reach hosts through
+#   agentcubicle host forget NAME                         # Forget the learned host key of a gateway host
 #   agentcubicle check [--img IMAGE]                     # Inspect image for required tools
 #   agentcubicle list [--name NAME]                      # List containers
 #   agentcubicle shell [--name NAME]                     # Shell into running container
@@ -443,6 +444,7 @@ USAGE_COMMIT="agentcubicle commit [--name NAME]"
 USAGE_CLEANUP="agentcubicle cleanup"
 USAGE_SHARE="agentcubicle share <create NAME [--mailbox]|list|rm NAME>"
 USAGE_GATEWAY="agentcubicle gateway <start|stop|restart|status>"
+USAGE_HOST="agentcubicle host forget NAME"
 
 _print_usage() {
   echo "Usage: $USAGE_RUN"
@@ -454,6 +456,7 @@ _print_usage() {
   echo "       $USAGE_CLEANUP"
   echo "       $USAGE_SHARE"
   echo "       $USAGE_GATEWAY"
+  echo "       $USAGE_HOST"
   echo "       agentcubicle --version"
   echo
   echo "Run 'agentcubicle <command> --help' (or 'agentcubicle claude --help') for details."
@@ -504,7 +507,7 @@ if [[ $# -gt 0 ]]; then
       echo "agentcubicle $AGENTCUBICLE_VERSION"
       exit 0
       ;;
-    setup|check|commit|cleanup|list|shell|share|gateway)
+    setup|check|commit|cleanup|list|shell|share|gateway|host)
       for HELP_ARG in "${@:2}"; do
         if [[ "$HELP_ARG" == -h || "$HELP_ARG" == --help ]]; then
           HELP_VAR="USAGE_$(printf %s "$1" | tr a-z A-Z)"
@@ -597,6 +600,50 @@ if [[ "${1:-}" == "share" ]]; then
       exit 1
       ;;
   esac
+  exit 0
+fi
+
+# `host forget NAME` only edits a file of the SSH gateway's state, so it is
+# handled here, before engine detection, like `share`. The gateway reads its
+# learned known_hosts on each connection, so this applies at once; the file is
+# rewritten atomically under the same lock as the gateway's writes.
+if [[ "${1:-}" == "host" ]]; then
+  if [[ "${2:-}" != forget || $# -ne 3 ]]; then
+    echo "Usage: $USAGE_HOST" >&2
+    exit 1
+  fi
+  _require_linux "agentcubicle host forget"
+  FORGET_NAME="$3"
+  if [[ ! "$FORGET_NAME" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then
+    echo "Error: invalid host name '$FORGET_NAME'." >&2
+    exit 1
+  fi
+  # The host's mode, from its line in hosts, if it has one.
+  FORGET_MODE="$(awk -v n="$FORGET_NAME" '{ sub(/#.*/, "") } $1 == n {
+      for (i = 3; i <= NF; i++) if ($i ~ /^hostkey=/) { print substr($i, 9); exit } }' \
+    "$SSH_CONFIG_DIR/hosts" 2>/dev/null || true)"
+  if [[ "$FORGET_MODE" == pin ]]; then
+    echo "$FORGET_NAME uses hostkey=pin: its key is the one pinned in $SSH_CONFIG_DIR/known_hosts." >&2
+    echo "host forget would not help; edit that file instead." >&2
+    exit 1
+  fi
+  if [[ "$FORGET_MODE" == off ]]; then
+    echo "$FORGET_NAME uses hostkey=off: no host key is stored for it."
+    exit 0
+  fi
+  FORGET_FILE="$SSH_STATE_DIR/known_hosts"
+  if ! awk -v n="$FORGET_NAME" '$1 == n { found = 1 } END { exit !found }' "$FORGET_FILE" 2>/dev/null; then
+    echo "No learned host key for $FORGET_NAME."
+    exit 0
+  fi
+  (
+    flock 9
+    FORGET_TMP="$(mktemp "$FORGET_FILE.XXXXXX")"
+    awk -v n="$FORGET_NAME" '$1 != n' "$FORGET_FILE" > "$FORGET_TMP"
+    chmod 600 "$FORGET_TMP"
+    mv -f "$FORGET_TMP" "$FORGET_FILE"
+  ) 9>>"$SSH_STATE_DIR/known_hosts.lock"
+  echo "Forgot the host key of $FORGET_NAME: the next connection to it learns the new one."
   exit 0
 fi
 

@@ -242,7 +242,7 @@ record_port() {  # record_port NAME [silent]: waits for the SSH banner, or an op
 }
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 ssh_banner() { [[ "$(timeout 2 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"; head -c 4 <&3' _ "$1" 2>/dev/null)" == SSH- ]]; }
-forget() { sed -i "/^$1 /d" "$STATE/known_hosts"; }
+forget() { "$AC" host forget "$1" >"$OUT/forget.out" 2>&1; }
 stop_target() { $ENGINE rm -f "$P-$1" >/dev/null 2>&1; }
 
 set_hosts() { printf '%s\n' "$@" >"$CFG/hosts"; }
@@ -564,10 +564,21 @@ stop_target tw
 start_target tw -e REGEN=1
 agent "$A" 'ssh xcp1 true; echo "status=$?"'
 check "accept-new refuses a changed key" bash -c "grep -q 'host key of xcp1 changed; ask the user to run agentcubicle host forget xcp1 if the machine was reinstalled' '$OUT/last.err' && grep -qx status=255 '$OUT/last.out'"
-forget xcp1
+"$AC" host forget xcp1 >"$OUT/last.out" 2>"$OUT/last.err"
+check "host forget removes the learned key" bash -c "grep -q 'Forgot the host key of xcp1' '$OUT/last.out' && ! grep -q '^xcp1 ' '$STATE/known_hosts' && grep -q '^warnh ' '$STATE/known_hosts'"
 forget vm1
 agent "$A" 'ssh xcp1 hostname'
 check "accept-new learns again once the key is forgotten" grep -qx ta "$OUT/last.out"
+"$AC" host forget xcp9 >"$OUT/last.out" 2>"$OUT/last.err"
+check "host forget of a host with no learned key says so" grep -qx "No learned host key for xcp9." "$OUT/last.out"
+"$AC" host forget pinh >"$OUT/last.out" 2>"$OUT/last.err"
+check "host forget of a pin host says to edit the pinned known_hosts" bash -c "grep -q 'pinh uses hostkey=pin' '$OUT/last.err' && grep -q 'edit that file instead' '$OUT/last.err'"
+"$AC" host forget offh >"$OUT/last.out" 2>"$OUT/last.err"
+check "host forget of an off host says nothing is stored" has "$OUT/last.out" "offh uses hostkey=off"
+"$AC" host forget 'bad/name' >"$OUT/last.out" 2>"$OUT/last.err"
+check "host forget refuses an invalid name" has "$OUT/last.err" "invalid host name"
+"$AC" host remember x >"$OUT/last.out" 2>"$OUT/last.err"
+check "host with another action prints its usage" has "$OUT/last.err" "Usage: agentcubicle host forget NAME"
 old_warn_key="$(grep '^warnh ' "$STATE/known_hosts")"
 agent "$A" 'ssh warnh hostname'
 check "warn reports a changed key and goes on" bash -c "grep -q 'host key of warnh changed since the last connection; accepted because warnh uses hostkey=warn. This is expected if warnh was just reinstalled; otherwise, tell the user.' '$OUT/last.err' && grep -qx tw '$OUT/last.out'"
