@@ -343,13 +343,13 @@ Commit the current running container as `agentcubicle`, persisting any runtime c
 |-------------|----------------------------------------------------------------|
 | `--name N`  | Commit a specific container by name (running or stopped) |
 
-Without `--name`, the script lists running `ac-*` containers interactively and asks you to pick one.
+Without `--name`, the script lists running `ac-*` containers interactively and asks you to pick one. The SSH gateway container is never offered, and `commit --name ac-ssh-gateway` is refused: committing it would write the gateway over the agent image.
 
 Containers are removed when the tool exits (see [Container lifetime](#container-lifetime)), so committing a *stopped* container only works if it was started with `--keep-container`. Committing a container while it is still running needs nothing special: run `agentcubicle commit` from a second terminal.
 
 ### `cleanup`
 
-Remove all exited containers with names prefixed `ac-`. Since containers are removed on exit, this applies to ones started with `--keep-container`, plus any left behind by an older version of the script.
+Remove all exited containers with names prefixed `ac-`. Since containers are removed on exit, this applies to ones started with `--keep-container`, plus any left behind by an older version of the script. It also has the SSH gateway revoke the grants of runs that are gone, and removes the socket directories the gateway kept for the containers it removes.
 
 ### `list`
 
@@ -372,11 +372,27 @@ Start an interactive root shell in a running container.
 |-------------|----------------------------------------------------------|
 | `--name N`  | Exec into a specific container by name                   |
 
-Without `--name`, lists running `ac-*` containers interactively and asks you to pick one. Refuses to shell into a stopped container.
+Without `--name`, lists running `ac-*` containers interactively and asks you to pick one. Refuses to shell into a stopped container. The picker leaves out the SSH gateway container, since it is for agents; `agentcubicle shell --name ac-ssh-gateway` opens a shell in the gateway, for debugging.
 
 ```sh
 agentcubicle shell
 agentcubicle shell --name ac-myproject-abc123
+```
+
+### `gateway`
+
+Runs the SSH gateway, the container through which agents reach the test machines you grant them (see [SSH access to test machines](#ssh-access-to-test-machines)). Linux only, for now.
+
+| Command | Description |
+|---------|-------------|
+| `gateway start` | Start the gateway container, `ac-ssh-gateway`, and wait until it is ready. The first start creates `~/.config/agentcubicle/ssh/` (with a commented `hosts` file and an empty `keys/`) and `~/.local/state/agentcubicle/ssh/`. Warns when lingering is off. Does nothing if the gateway already runs |
+| `gateway stop` | Stop it. Grants are kept: running agents get their hosts back at the next start |
+| `gateway restart` | Stop, then start; this is how a rebuilt image (`setup --gateway`) takes effect. SSH sessions open at the time drop |
+| `gateway status` | Whether it runs, the agents it serves with their hosts, and the age and asyncssh version of its image (it is only rebuilt on request). Also revokes the grants of runs that are gone |
+
+```sh
+agentcubicle gateway start
+agentcubicle gateway status
 ```
 
 ### `share`
@@ -528,6 +544,46 @@ docker volume rm agentcubicle-containers-myproject-1a2b3c4d
 The agent is told through the first prompt and `AGENTCUBICLE_NESTED_CONTAINERS=1`. The image has no `docker` command, so a tool that looks for `docker` and then `podman` picks podman (`xcp-ng-dev` does, with no setting needed). A tool that only knows `docker` needs its own setting for the command it runs, passed with `--env`. An image built before podman was added does not get it from a plain `setup`: run `agentcubicle setup --clear` (add `--claude` if you use claude).
 
 Not tested yet: tools that need more than rootless podman, such as `mock`.
+
+### SSH access to test machines
+
+An agent can SSH into test machines you grant it, without ever holding a key. The keys stay in a separate container, the SSH gateway, which relays the agent's SSH sessions to the hosts it was given, and to no other. Linux only, for now.
+
+Set it up once:
+
+```sh
+agentcubicle setup --gateway          # build the gateway image
+agentcubicle gateway start            # the first start creates ~/.config/agentcubicle/ssh/
+ssh-keygen -t ed25519 -N '' -C agentcubicle-gateway -f ~/.config/agentcubicle/ssh/keys/default
+# Authorize keys/default.pub on the test machines, then list them in hosts:
+$EDITOR ~/.config/agentcubicle/ssh/hosts
+```
+
+`~/.config/agentcubicle/ssh/hosts` has one line per host:
+
+```
+# name      user@address[:port]    options
+xcp1        root@192.168.1.50      key=default hostkey=accept-new
+xcp-lab-01  root@192.168.1.60      key=default hostkey=pin
+install-vm  root@[fd00::70]:2222   key=default hostkey=warn
+```
+
+- `name`: letters, digits, `.`, `_` and `-`, 32 characters at most. This is what the agent types (`ssh xcp1`).
+- `user@address[:port]`: a host name, an IPv4 address, or an IPv6 address in brackets; the port defaults to 22. Host names are resolved inside the gateway container, so your `/etc/hosts` is not seen under docker, and mDNS names (`.local`) are not seen under either engine.
+- `key=NAME`: the private key `keys/NAME`. Keys are unencrypted on disk, since the gateway runs unattended, with no SSH agent, so use keys dedicated to these hosts rather than your own. A key file readable by group or others is refused.
+- `hostkey=MODE`, required, since there is no default:
+  - `accept-new`, the usual one: the first host key seen is stored, and a change refuses the connection. After reinstalling a machine, reset it with `agentcubicle host forget NAME`.
+  - `pin`, for long-lived hosts: the key must be in `~/.config/agentcubicle/ssh/known_hosts`, under the name: `xcp-lab-01 ssh-ed25519 AAAA...`.
+  - `warn`, for machines reinstalled so often that `accept-new` would get in the way every time: a changed key is accepted and stored, but the agent is told (and asked to tell you if it did not reinstall the machine itself), and the audit log records it.
+  - `off`: no check at all, and nothing said. It should almost never be needed, since `warn` covers frequent reinstalls while still reporting changes. Nothing tells the agent if an impostor answers, so what comes back from such a host cannot be trusted.
+- Changes apply to the next connection, without a restart, and connections open to a host whose line or key changed are closed. An invalid line only affects its own host: `gateway status` lists such lines.
+
+Things to know:
+
+- The gateway's sockets are in `$XDG_RUNTIME_DIR`, which logind removes when your last login session ends, unless lingering is on. Agents left running (in tmux after an SSH disconnect, say) then lose SSH access without a message. Run `loginctl enable-linger` once; `gateway start` warns while it is off. The gateway is not started at boot: start it when you need it.
+- The audit log, `~/.local/state/agentcubicle/ssh/gateway.log`, has one JSON record per line: connections, refusals, host key events, and every command line an agent runs through the gateway (cut at 4 KB). Command lines can contain secrets. Environment variables sent with `SetEnv` are logged by name only, and what happens inside a shell or an sftp session is not recorded. `gateway.err` next to it has what the gateway itself prints.
+- One process relays every agent's sessions, so one agent's large transfer slows the others.
+- `agentcubicle shell --name ac-ssh-gateway` opens a shell in the gateway, for debugging.
 
 ### Container lifetime
 

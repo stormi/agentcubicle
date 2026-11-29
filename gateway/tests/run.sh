@@ -48,11 +48,13 @@ GW_IMG="${LOCALHOST}$P-gateway"
 TARGET_IMG="${LOCALHOST}$P-target"
 AGENT_IMG="${LOCALHOST}$P-agent"
 MAIN_IMG="${LOCALHOST}agentcubicle"
-GW="$P-gateway"
-# Test hooks of the agentcubicle script: its gateway image and container get
-# this run's names, so the user's are never touched.
+# The ac- prefix puts it in the pickers and in cleanup, like the real one.
+GW="ac-$P-gw"
+# Test hooks of the agentcubicle script: its gateway image, container and
+# directories get this run's names, so the user's are never touched.
 export AGENTCUBICLE_TEST_GATEWAY_IMAGE="$P-gateway"
 export AGENTCUBICLE_TEST_GATEWAY_NAME="$GW"
+export AGENTCUBICLE_TEST_GATEWAY_DIR="$WORK"
 export AGENTCUBICLE_NO_UPDATE_CHECK=1
 export AGENTCUBICLE_ENGINE="$ENGINE"
 
@@ -65,7 +67,7 @@ declare -A PORTS=()
 cleanup() {
   local ids pid
   for pid in "${LOCK_PIDS[@]}"; do kill "$pid" 2>/dev/null; done
-  ids="$($ENGINE ps -aq --filter "label=acgwtest=$P" 2>/dev/null)"
+  ids="$($ENGINE ps -aq --filter "label=acgwtest=$P" 2>/dev/null; $ENGINE ps -aq --filter "name=^ac-$P-" 2>/dev/null)"
   if [[ -n "$ids" ]]; then
     # shellcheck disable=SC2086
     $ENGINE rm -f $ids >/dev/null 2>&1
@@ -172,21 +174,9 @@ wait_until() {  # wait_until SECONDS COMMAND...
   done
 }
 
-GW_ARGS=(--init --read-only --cap-drop=ALL --security-opt no-new-privileges --security-opt label=disable
-  --tmpfs /tmp -e USER=gateway -e HOME=/tmp)
-if [[ "$ENGINE" == podman ]]; then
-  GW_ARGS+=(--userns=keep-id)
-else
-  GW_ARGS+=(--user "$(id -u):$(id -g)")
-fi
-
 gw_ping() { $ENGINE exec "$GW" gatewayctl ping >/dev/null 2>&1; }
-start_gateway() {
-  $ENGINE run -d --rm --name "$GW" --label "acgwtest=$P" --label "agentcubicle.owner-uid=$(id -u)" "${GW_ARGS[@]}" \
-    -v "$CFG:/config:ro" -v "$STATE:/state" -v "$RUNDIR:/run/gw" "$GW_IMG" >/dev/null || return 1
-  wait_until 10 gw_ping
-}
-stop_gateway() { $ENGINE stop "$GW" >/dev/null 2>&1; wait_until 15 gw_gone; }
+start_gateway() { "$AC" gateway start >"$OUT/last.out" 2>"$OUT/last.err" && gw_ping; }
+stop_gateway() { "$AC" gateway stop >"$OUT/last.out" 2>"$OUT/last.err" && gw_gone; }
 gw_gone() { [[ -z "$($ENGINE ps -aq --filter "name=^$GW\$")" ]]; }
 gwctl() { $ENGINE exec "$GW" gatewayctl "$@" >"$OUT/ctl.out" 2>"$OUT/ctl.err"; }
 
@@ -350,9 +340,34 @@ check "the agent image has ssh and the ssh_config.d include" "$ENGINE" run --rm 
 "$AC" check >"$OUT/last.out" 2>"$OUT/last.err"
 check "check reports openssh-client" grep -q "✓ openssh-client" "$OUT/last.out"
 
+# --- gateway start, stop, status --------------------------------------------------
+
+"$AC" gateway status >"$OUT/last.out" 2>"$OUT/last.err"
+check "gateway status when it is not running" bash -c "grep -q 'is not running; start it with: agentcubicle gateway start' '$OUT/last.out' && grep -q 'Image $GW_IMG: built [0-9][0-9]* day(s) ago, asyncssh 2' '$OUT/last.out'"
+AGENTCUBICLE_TEST_GATEWAY_IMAGE="$P-missing" "$AC" gateway start >"$OUT/last.out" 2>"$OUT/last.err"
+check "gateway start without the image says to run setup --gateway" has "$OUT/last.err" "run 'agentcubicle setup --gateway'"
+$ENGINE run -d --rm --name "ac-$P-foreign" --label "acgwtest=$P" --label agentcubicle.owner-uid=4242424 "$AGENT_IMG" sleep 600 >/dev/null
+AGENTCUBICLE_TEST_GATEWAY_NAME="ac-$P-foreign" "$AC" gateway start >"$OUT/last.out" 2>"$OUT/last.err"
+check "a gateway container of another user is refused, not used" has "$OUT/last.err" "exists but does not belong to you (owner UID: 4242424)"
+$ENGINE rm -f "ac-$P-foreign" >/dev/null 2>&1
+AGENTCUBICLE_TEST_GATEWAY_DIR="$WORK/fresh" AGENTCUBICLE_TEST_GATEWAY_NAME="ac-$P-fresh" "$AC" gateway start >"$OUT/last.out" 2>"$OUT/last.err"
+check "the first start creates the config: hosts with an example, keys/ mode 700, its host key" bash -c \
+  "grep -q '^# xcp1   root@192.168.1.50' '$WORK/fresh/config/hosts' && [[ \$(stat -c %a '$WORK/fresh/config/keys') == 700 ]] && [[ -s '$WORK/fresh/state/gateway_host_key' ]] && [[ -d '$WORK/fresh/run/locks' ]]"
+check "the gateway container is locked down and labelled with its owner" bash -c \
+  "[[ \$($ENGINE inspect -f '{{.HostConfig.ReadonlyRootfs}} {{index .Config.Labels \"agentcubicle.owner-uid\"}}' ac-$P-fresh) == 'true $(id -u)' ]]"
+if [[ "$(loginctl show-user "$(id -u)" -p Linger --value 2>/dev/null)" == no ]]; then
+  check "gateway start warns when lingering is off" has "$OUT/last.err" "loginctl enable-linger"
+else
+  check "gateway start does not warn when lingering is on" hasnt "$OUT/last.err" "lingering is off"
+fi
+AGENTCUBICLE_TEST_GATEWAY_DIR="$WORK/fresh" AGENTCUBICLE_TEST_GATEWAY_NAME="ac-$P-fresh" "$AC" gateway stop >/dev/null 2>&1
+
 # --- The gateway on its own ---------------------------------------------------
 
-check "gateway starts and answers gatewayctl ping" start_gateway
+check "gateway start starts it, and it answers gatewayctl ping" start_gateway
+check "gateway start says it is running" has "$OUT/last.out" "The SSH gateway is running ($GW)."
+"$AC" gateway start >"$OUT/last.out" 2>"$OUT/last.err"
+check "gateway start does nothing when it already runs" has "$OUT/last.out" "already running"
 check "gateway.err says it is ready" has "$STATE/gateway.err" "gateway ready"
 check "the gateway's host key is generated and kept in the state directory" test -s "$STATE/gateway_host_key"
 
@@ -396,7 +411,7 @@ mkdir -p "$WORK/guard"
 cat >"$WORK/guard/$ENGINE" <<EOF
 #!/bin/sh
 case "\$1 \$2" in
-  "image rm"*|"rmi "*|"build "*) echo "guard: refused \$*" >&2; exit 99 ;;
+  "image rm"*|"rmi "*|"build "*|"commit "*) echo "guard: refused \$*" >&2; exit 99 ;;
 esac
 exec "$(command -v "$ENGINE")" "\$@"
 EOF
@@ -599,7 +614,19 @@ wait "$apid"
 check "upload to a slow reader: complete, and the gateway does not buffer it (RSS ${before} -> ${during} kB)" \
   bash -c "grep -qx 300000000 '$OUT/last.out' && (( $during - $before < 60000 ))"
 
-# --- gatewayctl ---------------------------------------------------------------------
+# --- gatewayctl, gateway status, pickers, cleanup ------------------------------------
+
+"$AC" gateway status >"$OUT/last.out" 2>"$OUT/last.err"
+check "gateway status lists the agents with their hosts, the image's age and asyncssh" bash -c \
+  "grep -q '^$A: xcp1' '$OUT/last.out' && grep -q 'is running ($GW)' '$OUT/last.out' && grep -q 'built [0-9][0-9]* day(s) ago, asyncssh 2' '$OUT/last.out'"
+"$AC" shell </dev/null >"$OUT/last.out" 2>"$OUT/last.err"
+check "the shell picker leaves the gateway out" bash -c "! grep -q ') $GW\$' '$OUT/last.out' && { ! grep -q 'No running containers' '$OUT/last.out' || grep -q \"agentcubicle shell --name $GW' opens a shell in it\" '$OUT/last.out'; }"
+script -qec "$AC shell --name $GW" /dev/null <<<'echo inside-$((6*7)); exit' >"$OUT/last.out" 2>&1
+check "shell --name reaches the gateway" grep -q inside-42 "$OUT/last.out"
+PATH="$WORK/guard:$PATH" "$AC" commit </dev/null >"$OUT/last.out" 2>"$OUT/last.err"
+check "the commit picker leaves the gateway out" bash -c "! grep -q ') $GW\$' '$OUT/last.out' && ! grep -q guard: '$OUT/last.err'"
+PATH="$WORK/guard:$PATH" "$AC" commit --name "$GW" >"$OUT/last.out" 2>"$OUT/last.err"
+check "commit --name refuses the gateway" bash -c "grep -q '$GW is the SSH gateway, not an agent' '$OUT/last.err' && ! grep -q guard: '$OUT/last.err'"
 
 gwctl status
 check "status lists the agents and their hosts" bash -c "grep -q '^$A: xcp1' '$OUT/ctl.out' && grep -q '^$B: vm2' '$OUT/ctl.out' && grep -q '^asyncssh ' '$OUT/ctl.out'"
@@ -629,10 +656,31 @@ check "lock files are never unlinked" test -e "$RUNDIR/locks/$(id_of "$S").lock"
 
 # --- Stop and restart ---------------------------------------------------------------
 
+# cleanup removes every exited ac- container of the user: only run it when
+# there is none but this run's.
+OTHERS="$($ENGINE ps -a --filter 'name=^ac-' --filter status=exited --format '{{.Names}}' | grep -v "^ac-$P-" || true)"
+if [[ -n "$OTHERS" ]]; then
+  echo "SKIP  cleanup (it would also remove other exited ac- containers: $(echo "$OTHERS" | tr '\n' ' '))"
+else
+  KC="ac-$P-kept"
+  $ENGINE run --name "$KC" --label "acgwtest=$P" "$AGENT_IMG" true >/dev/null 2>&1
+  hold_lock "$KC"
+  gwctl grant --keep-dir "$KC" xcp1
+  gwctl revoke "$KC"
+  release_lock "$KC"
+  "$AC" cleanup >"$OUT/last.out" 2>"$OUT/last.err"
+  check "cleanup removes a kept container and its kept socket directory" bash -c \
+    "[[ -z \$($ENGINE ps -aq --filter name=^$KC\$) && ! -e '$RUNDIR/agents/$(id_of "$KC")' ]]"
+fi
+
 grant "$A" xcp1
+"$AC" gateway restart >"$OUT/last.out" 2>"$OUT/last.err"
+agent "$A" 'ssh xcp1 hostname'
+check "gateway restart keeps the grants of running agents" grep -qx ta "$OUT/last.out"
 R=ac-gone-eeeeeeee
 grant "$R" xcp1
 stop_gateway
+check "gateway stop says grants are kept" has "$OUT/last.out" "Grants are kept"
 check "SIGTERM stops the gateway cleanly" bash -c "grep -q 'gateway stopped' '$STATE/gateway.err' && tail -n1 '$STATE/gateway.log' | grep -q gateway-stop"
 check "stop unlinks the sockets and keeps the grant records" test ! -e "$ADIR/xcp1.sock" -a -e "$RUNDIR/grants/$(id_of "$A")"
 agent "$A" 'ssh xcp1 true'

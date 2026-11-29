@@ -1269,6 +1269,75 @@ to the agent's home on either engine path, so there is nothing for `commit`
 to bake into the image. An image built before this does not get it from a
 plain `setup`, only from `setup --clear`.
 
+### Running the gateway
+
+One gateway, shared by every agent, started by the user with `agentcubicle
+gateway start`; a gateway per agent container, started and removed with each
+run, was dropped. Runs never start it. It is not started at boot either; a
+systemd user unit or a podman quadlet could come later.
+
+- **Fixed name, `ac-ssh-gateway`**, since there is one at a time. The `ac-`
+  prefix puts it in `list` and `cleanup`. Every engine filter on it is
+  anchored (`name=^ac-ssh-gateway$`): `--filter name=` matches substrings,
+  and agent containers of a project called `ssh-gateway` are named
+  `ac-ssh-gateway-<hex>`. On a rootful docker daemon shared by several users
+  the name is global; the container carries its owner's UID as a label, and
+  a gateway of another UID is refused rather than used. A name per user was
+  dropped.
+- **The pickers.** `shell` and `commit` list `^ac-` containers. `commit`
+  never offers the gateway, and refuses it with `--name`: committing it would
+  write the gateway over the agent image. The `shell` picker leaves it out,
+  since it is for agents (the gateway would be the only choice when no agent
+  runs), but `shell --name ac-ssh-gateway` works: it is not a protection (the
+  user can read the keys on the host anyway), and a shell there helps
+  debugging. When the gateway is the only `ac-` container running, the
+  picker's message says so.
+- **Started with `--rm`**, so a crash or a reboot never leaves a stopped
+  container in the way of the next start; what the gateway prints goes to
+  `gateway.err` in the state directory, so nothing is lost. `start` waits
+  until `gatewayctl ping` answers (10 s at most, then it prints the end of
+  `gateway.err`). It is started with `--init`, and handles SIGTERM itself.
+- **Runs as the host user** (`--userns=keep-id` on podman, `--user UID:GID`
+  on docker), so sockets and state files belong to the user. Under docker
+  that UID has no passwd entry, and asyncssh refuses to start without one
+  ("Unknown local username"), so `USER` and `HOME` are set.
+- **Locked down**, since it holds the keys: `--read-only`, `--cap-drop=ALL`,
+  `no-new-privileges`, a tmpfs on `/tmp` (where its control socket is), and
+  `label=disable`, so that on SELinux hosts an agent can connect to a socket
+  the gateway created. On the engine's default network, which it needs to
+  reach the targets, with no published port.
+- **Mounts**: `~/.config/agentcubicle/ssh/` read-only at `/config`, the state
+  directory at `/state`, and `$XDG_RUNTIME_DIR/agentcubicle/ssh-gateway/` at
+  `/run/gw`. The first start creates the directories (mode 700, and a
+  commented `hosts`); the gateway generates its own host key.
+- **The runtime directory goes away at logout.** logind removes
+  `$XDG_RUNTIME_DIR` when the user's last session ends, unless lingering is
+  on (it is off by default), and the sockets go with it, without any
+  message. Rootless podman needs that directory too, but rootful docker
+  containers are not tied to the session at all. So `start` warns when
+  `loginctl` reports lingering off. When `XDG_RUNTIME_DIR` is unset (under
+  `su`, `sudo -u`, cron), `/run/user/<uid>` is used when it exists and
+  belongs to the user.
+- **Stop keeps grants, restart keeps grants, not sessions**: see "Grants and
+  the control channel". `restart` is also how a rebuilt image takes effect.
+- **`status`** says whether it runs, lists the agents it serves with their
+  hosts (sweeping leftover grants on the way), and shows the image's age and
+  asyncssh version.
+- **`cleanup`** has the gateway sweep, then removes, with each exited
+  container it removes, the socket directory the gateway kept for it (a
+  `--keep-container` run's), and, when the gateway is stopped, a grant left
+  for it whose lock is free, under that lock.
+- Linux only for now: `gateway start` (and runs with hosts) stop with a
+  message elsewhere.
+
+Test hooks, like `AGENTCUBICLE_TEST_CMD` and not meant for users:
+`AGENTCUBICLE_TEST_GATEWAY_DIR` moves the config, state and runtime
+directories under one directory, and `AGENTCUBICLE_TEST_GATEWAY_NAME` and
+`AGENTCUBICLE_TEST_GATEWAY_IMAGE` rename the container and the image, so that
+`gateway/tests/run.sh` never touches the user's gateway. (Pointing
+`XDG_RUNTIME_DIR` or `XDG_CONFIG_HOME` elsewhere would also move rootless
+podman's own runtime and configuration.)
+
 ### Tests
 
 `gateway/tests/run.sh` sets up everything with containers (sshd targets,
@@ -1277,4 +1346,7 @@ the gateway and sends host key updates, agent containers), runs every case,
 and cleans up, with either engine. `gateway/tests/test_gateway.py` holds the
 unit tests of the parts that need no network (the `hosts` parser, the agent
 id, `ssh_config` generation, audit records), run inside the gateway image
-by `run.sh`. It is the project's first test file outside the CI workflow.
+by `run.sh`. `.github/workflows/engines.yml` calls `run.sh` on both engines
+rather than repeating the cases in YAML, so the docker path is checked with
+the same cases. It is the project's first test file outside the CI
+workflow.
