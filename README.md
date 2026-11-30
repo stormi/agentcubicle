@@ -596,6 +596,7 @@ agentcubicle claude --host xcp1 --host xcp-lab-01
 
 The agent uses plain `ssh xcp1` (or the host's address, when no other granted host uses it and it is not the name of another host), `scp`, `sftp` and `rsync -e ssh`, as usual. It is not told which hosts it has: mention them, as with shares. A host not defined in `hosts` stops the run before it starts, and `--host` needs the gateway running: runs never start it.
 
+- With Claude Code, a `permissions.deny` rule for `Bash(ssh:*)` (or `scp`, `sftp`, `rsync`) in your settings makes Claude refuse to run it, since a deny rule wins over everything. A `--host` run warns when the container's `settings.json` (or your `~/.claude/settings.json`, before the container's copy is made), `.claude/settings.json` or `.claude/settings.local.json` has one: remove the rule to let the agent reach its hosts.
 - Hosts are granted when the run starts, not while it runs. To add one, quit the tool and start it again with the extra `--host`; with Claude Code, `agentcubicle claude --host xcp1 --host xcp2 --continue` resumes the conversation (opencode starts a new one).
 - When the run ends, its grant is revoked and its open connections are closed. A `--keep-container` container started again later has no SSH access.
 - Port forwarding (`-L`, `-R`, `-D`, `-W`) and agent forwarding are always refused. `ssh -p` with a port other than the configured one fails with a message, and so does another user than the configured one (`ssh admin@xcp1`).

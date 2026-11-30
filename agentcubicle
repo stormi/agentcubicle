@@ -154,6 +154,25 @@ _gateway_runtime_dir() {
   _ssh_runtime_dir "$@"
 }
 
+# With --host under claude: warns when a settings file that Claude Code reads
+# in the container denies ssh (or scp, sftp, rsync) to its Bash tool, since a
+# deny rule wins over everything and the agent would only see a refusal. The
+# container's settings.json is the claude-home copy, or the host's settings
+# when that copy has not been made yet (it is copied on first start).
+_warn_claude_denies_ssh() {
+  local f rules user_settings="$WORKDIR/.agentcubicle/claude-home/settings.json"
+  command -v jq >/dev/null 2>&1 || return 0
+  [[ -f "$user_settings" ]] || user_settings="$CONFIG_HOME/settings.json"
+  for f in "$user_settings" "$WORKDIR/.claude/settings.json" "$WORKDIR/.claude/settings.local.json"; do
+    [[ -f "$f" ]] || continue
+    rules="$(jq -r '.permissions.deny // [] | .[] | strings
+                    | select(test("^Bash\\((ssh|scp|sftp|rsync)([: ].*)?\\)$"))' "$f" 2>/dev/null)" || continue
+    [[ -n "$rules" ]] || continue
+    echo "agentcubicle: warning: $f denies $(paste -sd, - <<<"$rules" | sed 's/,/, /g') to Claude Code," >&2
+    echo "so it will refuse to reach the hosts granted with --host. Remove the rule to let it." >&2
+  done
+}
+
 _require_linux() {
   if [[ "$(uname -s)" != Linux ]]; then
     echo "Error: $1 is only supported on Linux for now." >&2
@@ -1920,6 +1939,10 @@ if [[ ${#GRANT_HOSTS[@]} -gt 0 ]]; then
     exit 1
   fi
   _gateway_runtime_dir
+  if [[ "$TOOL" == claude ]]; then
+    CONFIG_HOME="$(_config_home)"
+    _warn_claude_denies_ssh
+  fi
 fi
 
 CONTAINER_NAME="${CMD_NAME:-$(_generate_name)}"
