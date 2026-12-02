@@ -20,6 +20,7 @@ I'm sharing the result in case it's useful to anyone, but I don't make any promi
 - Tool auto-updates are disabled inside the container: an update cannot outlive a container that is removed on exit, and the restart it asks for cannot happen. Tool versions come from the image and are refreshed by rebuilding it.
 - Minimal mounts: project dir (rw, or ro with `--readonly` while `.agentcubicle/` stays rw), plus tool config read-only (`~/.config/opencode` for opencode; only `~/.claude/settings.json` for Claude, never the OAuth/credentials files).
 - Named shares: host directories you create once (`agentcubicle share create NAME`) and enable per container (`--share NAME` or `--share NAME:ro`), so two containers can exchange files without either seeing the other's project. `--share-dir PATH` mounts any host directory the same way for one session, read-only by default (for example, part of another agent's workspace).
+- SSH access to test machines without giving the agent a key: a separate gateway container holds the keys and relays the agent's `ssh`, `scp`, `sftp` and `rsync` only to the hosts you grant a run with `--host` (see [SSH access to test machines](#ssh-access-to-test-machines)).
 - Files you create come out owned by you on the host: under Docker via a root-phase UID/GID remap, under rootless Podman via `--userns=keep-id`.
 - Runs on Docker or rootless Podman. The engine is auto-detected (Podman preferred when both are installed); set `AGENTCUBICLE_ENGINE=docker` or `=podman` to override.
 - Auto-detected clipboard/display passthrough (Wayland socket or X11 `/tmp/.X11-unix` + `XAUTHORITY`). Works well for me with opencode's "selecting text copies it" behaviour. The Podman path is newer and less exercised here than the Docker one.
@@ -317,8 +318,12 @@ Builds the `agentcubicle` image on top of `ghcr.io/anomalyco/opencode` with a fu
 |-------------|--------------------------------------------------------------|
 | `--clear`   | Force rebuild, removing any existing `agentcubicle` image |
 | `--claude`  | Ensure Claude Code is installed; if missing, build on top of the current image |
+| `--gateway` | Also build the SSH gateway image, `agentcubicle-ssh-gateway`, from the `gateway/` directory next to the script (found through symlinks). Rebuilt only when its sources changed, or with `--clear` |
+| `--gateway-dir D` | Same, from directory `D`, which must hold a `Containerfile`; implies `--gateway`. For a script installed on its own, without `gateway/` next to it |
 
 `setup` does not require a tool argument. It always builds the base image with dev tools. `--claude` adds Claude Code as a separate layer on top of whatever image already exists; it does not rebuild the base from scratch.
+
+The SSH gateway image is only built on request, by `setup --gateway`: a plain `setup` never builds it, and neither do runs. It carries a label with a hash of its sources, so `setup --gateway` says "is ready" when nothing changed. A rebuilt image takes effect when the gateway is restarted. `setup --gateway --clear` refuses while the gateway runs: stop it first.
 
 `--clear` while containers from the image exist: with Docker it goes ahead and lists them. They keep running on the old image until they exit, and only containers started afterwards get the rebuilt one. With Podman it refuses and lists them, because removing the image there also removes every container using it, running sessions included. Exit the running ones, run `agentcubicle cleanup` for stopped ones, then retry.
 
@@ -339,13 +344,13 @@ Commit the current running container as `agentcubicle`, persisting any runtime c
 |-------------|----------------------------------------------------------------|
 | `--name N`  | Commit a specific container by name (running or stopped) |
 
-Without `--name`, the script lists running `ac-*` containers interactively and asks you to pick one.
+Without `--name`, the script lists running `ac-*` containers interactively and asks you to pick one. The SSH gateway container is never offered, and `commit --name ac-ssh-gateway` is refused: committing it would write the gateway over the agent image.
 
 Containers are removed when the tool exits (see [Container lifetime](#container-lifetime)), so committing a *stopped* container only works if it was started with `--keep-container`. Committing a container while it is still running needs nothing special: run `agentcubicle commit` from a second terminal.
 
 ### `cleanup`
 
-Remove all exited containers with names prefixed `ac-`. Since containers are removed on exit, this applies to ones started with `--keep-container`, plus any left behind by an older version of the script.
+Remove all exited containers with names prefixed `ac-`. Since containers are removed on exit, this applies to ones started with `--keep-container`, plus any left behind by an older version of the script. It also has the SSH gateway revoke the grants of runs that are gone, and removes the socket directories the gateway kept for the containers it removes.
 
 ### `list`
 
@@ -368,11 +373,35 @@ Start an interactive root shell in a running container.
 |-------------|----------------------------------------------------------|
 | `--name N`  | Exec into a specific container by name                   |
 
-Without `--name`, lists running `ac-*` containers interactively and asks you to pick one. Refuses to shell into a stopped container.
+Without `--name`, lists running `ac-*` containers interactively and asks you to pick one. Refuses to shell into a stopped container. The picker leaves out the SSH gateway container, since it is for agents; `agentcubicle shell --name ac-ssh-gateway` opens a shell in the gateway, for debugging.
 
 ```sh
 agentcubicle shell
 agentcubicle shell --name ac-myproject-abc123
+```
+
+### `gateway`
+
+Runs the SSH gateway, the container through which agents reach the test machines you grant them (see [SSH access to test machines](#ssh-access-to-test-machines)). Linux only, for now.
+
+| Command | Description |
+|---------|-------------|
+| `gateway start` | Start the gateway container, `ac-ssh-gateway`, and wait until it is ready. The first start creates `~/.config/agentcubicle/ssh/` (with a commented `hosts` file and an empty `keys/`) and `~/.local/state/agentcubicle/ssh/`. Warns when lingering is off. Does nothing if the gateway already runs |
+| `gateway stop` | Stop it. Grants are kept: running agents get their hosts back at the next start |
+| `gateway restart` | Stop, then start; this is how a rebuilt image (`setup --gateway`) takes effect. SSH sessions open at the time drop |
+| `gateway status` | Whether it runs, the agents it serves with their hosts, and the age and asyncssh version of its image (it is only rebuilt on request). Also revokes the grants of runs that are gone |
+
+```sh
+agentcubicle gateway start
+agentcubicle gateway status
+```
+
+### `host`
+
+`host forget NAME` forgets the host key the SSH gateway learned for host `NAME` (one using `hostkey=accept-new` or `hostkey=warn`), typically after reinstalling the machine; the next connection learns the new key. It applies at once, without restarting the gateway, and works without a container engine. For a `hostkey=pin` host it refuses and says to edit the pinned `~/.config/agentcubicle/ssh/known_hosts` instead, since that is where its key comes from.
+
+```sh
+agentcubicle host forget xcp1
 ```
 
 ### `share`
@@ -411,6 +440,7 @@ If no subcommand is given, a new container is started based on `agentcubicle` wi
 | `--mount P` | Extra mount, e.g. `--mount /etc/ssh:/etc/ssh:ro`. Repeatable.  |
 | `--share S` | Mount the named share `S` at `/shares/S`, read-write by default; `S:ro` mounts it read-only. The share must exist (`share create`). Repeatable. |
 | `--share-dir D` | Mount host directory `D` at `/shares/<basename of D>` for this session, **read-only by default**; `D:rw` mounts it read-write. Repeatable. |
+| `--host H` | Let the agent SSH into host `H`, defined in `~/.config/agentcubicle/ssh/hosts`, through the SSH gateway, without a key. Repeatable. See [SSH access to test machines](#ssh-access-to-test-machines). |
 | `--env E`   | Extra env var: `--env NAME=value`, or `--env NAME` to take the value from your environment (keeps it out of the process list, see below). Repeatable. |
 | `--keep-container` | Keep the container after the tool exits. Without it, the container is removed on exit. |
 | `--readonly` | Mount the project read-only, except `.agentcubicle/` (the agent's persistent memory and Claude Code state), which stays writable. The agent can therefore still edit its local rules, memory and `claude-home/settings.json` (hooks included), and those edits apply to later read-write sessions too. Mounts from `--share`, `--share-dir` and `--mount` keep their own mode. The agent is told through the first prompt and `AGENTCUBICLE_READONLY=1`. |
@@ -525,6 +555,70 @@ The agent is told through the first prompt and `AGENTCUBICLE_NESTED_CONTAINERS=1
 
 Not tested yet: tools that need more than rootless podman, such as `mock`.
 
+### SSH access to test machines
+
+An agent can SSH into test machines you grant it, without ever holding a key. The keys stay in a separate container, the SSH gateway, which relays the agent's SSH sessions to the hosts it was given, and to no other. Linux only, for now.
+
+Set it up once:
+
+```sh
+agentcubicle setup --gateway          # build the gateway image
+agentcubicle gateway start            # the first start creates ~/.config/agentcubicle/ssh/
+ssh-keygen -t ed25519 -N '' -C agentcubicle-gateway -f ~/.config/agentcubicle/ssh/keys/default
+# Authorize keys/default.pub on the test machines, then list them in hosts:
+$EDITOR ~/.config/agentcubicle/ssh/hosts
+```
+
+`~/.config/agentcubicle/ssh/hosts` has one line per host:
+
+```
+# name      user@address[:port]    options
+xcp1        root@192.168.1.50      key=default hostkey=accept-new
+xcp-lab-01  root@192.168.1.60      key=default hostkey=pin
+install-vm  root@[fd00::70]:2222   key=default hostkey=warn
+```
+
+- `name`: letters, digits, `.`, `_` and `-`, 32 characters at most. This is what the agent types (`ssh xcp1`).
+- `user@address[:port]`: a host name, an IPv4 address, or an IPv6 address in brackets; the port defaults to 22. Host names are resolved inside the gateway container, so your `/etc/hosts` is not seen under docker, and mDNS names (`.local`) are not seen under either engine.
+- `key=NAME`: the private key `keys/NAME`. Keys are unencrypted on disk, since the gateway runs unattended, with no SSH agent, so use keys dedicated to these hosts rather than your own. A key file readable by group or others is refused.
+- `hostkey=MODE`, required, since there is no default:
+  - `accept-new`, the usual one: the first host key seen is stored, and a change refuses the connection. After reinstalling a machine, reset it with `agentcubicle host forget NAME`.
+  - `pin`, for long-lived hosts: the key must be in `~/.config/agentcubicle/ssh/known_hosts`, under the name: `xcp-lab-01 ssh-ed25519 AAAA...`.
+  - `warn`, for machines reinstalled so often that `accept-new` would get in the way every time: a changed key is accepted and stored, but the agent is told (and asked to tell you if it did not reinstall the machine itself), and the audit log records it.
+  - `off`: no check at all, and nothing said. It should almost never be needed, since `warn` covers frequent reinstalls while still reporting changes. Nothing tells the agent if an impostor answers, so what comes back from such a host cannot be trusted.
+- Changes apply to the next connection, without a restart, and connections open to a host whose line or key changed are closed. An invalid line only affects its own host: `gateway status` lists such lines.
+
+Then grant hosts to a run with `--host`:
+
+```sh
+agentcubicle claude --host xcp1 --host xcp-lab-01
+```
+
+The agent uses plain `ssh xcp1` (or the host's address, when no other granted host uses it and it is not the name of another host), `scp`, `sftp` and `rsync -e ssh`, as usual. It is not told which hosts it has: mention them, as with shares. A host not defined in `hosts` stops the run before it starts, and `--host` needs the gateway running: runs never start it.
+
+- With Claude Code, a `permissions.deny` rule for `Bash(ssh:*)` (or `scp`, `sftp`, `rsync`) in your settings makes Claude refuse to run it, since a deny rule wins over everything. A `--host` run warns when the container's `settings.json` (or your `~/.claude/settings.json`, before the container's copy is made), `.claude/settings.json` or `.claude/settings.local.json` has one: remove the rule to let the agent reach its hosts.
+- Hosts are granted when the run starts, not while it runs. To add one, quit the tool and start it again with the extra `--host`; with Claude Code, `agentcubicle claude --host xcp1 --host xcp2 --continue` resumes the conversation (opencode starts a new one).
+- When the run ends, its grant is revoked and its open connections are closed. A `--keep-container` container started again later has no SSH access.
+- Port forwarding (`-L`, `-R`, `-D`, `-W`) and agent forwarding are always refused. `ssh -p` with a port other than the configured one fails with a message, and so does another user than the configured one (`ssh admin@xcp1`).
+- A host that was not granted has no entry, so `ssh xcp2` goes direct and fails with `Permission denied (publickey)`: there is no key in the container.
+- Only OpenSSH clients go through the gateway, since it works through `/etc/ssh/ssh_config`: libraries that ignore it (paramiko, libssh2, Go's `x/crypto/ssh`) do not.
+- Reusing a `--name` replaces the running container, as without `--host`; the new run then waits for the old one to release its grant.
+- It needs an image built with this feature (`setup --clear` for an older one, which a plain `setup` points out), and does not work with `--mount /etc/ssh:...`, which hides the image's `/etc/ssh/ssh_config.d`. The run stops with a message in both cases, as with a custom `--img` that lacks them.
+
+What a grant gives, and what it does not:
+
+- The gateway controls credentials, not network access: the agent's container already reaches every machine your host reaches; it only has no key.
+- A grant on a host where the agent gets a shell is durable. With root there, the agent can add a key of its own to `authorized_keys` and connect directly later, past the gateway and its audit log, until the machine is reinstalled or its `authorized_keys` checked. The gateway limits which hosts an agent can reach this way, not for how long.
+- Not having a key keeps the agent off other hosts only if granted hosts hold no credentials to them: from a shell on `xcp1`, the agent can use whatever `xcp1` holds (keys in `~/.ssh`, saved passwords). Root on one XCP-ng pool member controls the whole pool through XAPI, so granting one member grants the pool.
+- Pushing is not blocked: granting a host whose key can push to a git repository lets the agent push. Test machines are the intended use.
+
+Things to know:
+
+- The gateway's sockets are in `$XDG_RUNTIME_DIR`, which logind removes when your last login session ends, unless lingering is on. Agents left running (in tmux after an SSH disconnect, say) then lose SSH access without a message. Run `loginctl enable-linger` once; `gateway start` warns while it is off. The gateway is not started at boot: start it when you need it.
+- The audit log, `~/.local/state/agentcubicle/ssh/gateway.log`, has one JSON record per line: connections, refusals, host key events, and every command line an agent runs through the gateway (cut at 4 KB). Command lines can contain secrets. Environment variables sent with `SetEnv` are logged by name only, and what happens inside a shell or an sftp session is not recorded. `gateway.err` next to it has what the gateway itself prints.
+- One process relays every agent's sessions, so one agent's large transfer slows the others.
+- `agentcubicle shell --name ac-ssh-gateway` opens a shell in the gateway, for debugging.
+
 ### Container lifetime
 
 When the tool exits, the container is removed. Nothing is lost by that: your work
@@ -600,7 +694,7 @@ The following packages are installed in the `agentcubicle` image:
 | **Debuggers**| `gdb`, `gdb-dashboard`, `cgdb`, `valgrind`, `strace`                                                                                                           |
 | **Git**      | `git`, `git-lfs`, `gh`                                                                                                                                         |
 | **CLI tools**| `bat`, `diffutils`, `file`, `fzf`, `jq`, `lsof`, `patch`, `perl`, `sqlite`, `shellcheck`, `tree`                                                              |
-| **Network**  | `curl`, `curlie`, `httpie`, `nmap`, `netcat-openbsd`, `tcpdump`, `wrk`                                                                                         |
+| **Network**  | `curl`, `curlie`, `httpie`, `nmap`, `netcat-openbsd`, `openssh-client`, `tcpdump`, `wrk`                                                                       |
 | **Languages**| `lua5.4`, `luajit`, `nodejs`, `python3`, `py3-pip`, `uv`                                                                                                       |
 | **Containers**| `podman`, `crun`, `fuse-overlayfs`, `passt`, `shadow-uidmap` (used with `--nested-containers`) |
 | **System**   | `htop`, `tmux`, `bash`, `tzdata`, `ncurses-terminfo`                                                                                                           |

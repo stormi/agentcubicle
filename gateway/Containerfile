@@ -1,0 +1,10 @@
+# The agentcubicle SSH gateway image, built by `agentcubicle setup --gateway`
+# (see docs/DESIGN.md, "SSH gateway"). Only rebuilt on request: asyncssh and
+# OpenSSL fixes arrive with a rebuild (`setup --gateway --clear`).
+FROM docker.io/library/alpine:3.22
+RUN apk add --no-cache python3 py3-asyncssh
+COPY ssh-gateway.py /usr/local/lib/agentcubicle/ssh-gateway.py
+RUN printf '#!/bin/sh\nexec python3 /usr/local/lib/agentcubicle/ssh-gateway.py ctl "$@"\n' > /usr/local/bin/gatewayctl \
+ && chmod 755 /usr/local/bin/gatewayctl
+ENV PYTHONDONTWRITEBYTECODE=1
+ENTRYPOINT ["python3", "/usr/local/lib/agentcubicle/ssh-gateway.py", "serve"]

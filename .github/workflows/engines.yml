@@ -242,3 +242,12 @@ jobs:
           ! grep -q "Starting container" sudoout.txt
           # SUDO_USER is set here, so the message names the invoking user.
           grep -q "$(id -un)" sudoerr.txt
+
+      # The SSH gateway: gateway/tests/run.sh builds the gateway image under a
+      # test name, starts its own targets, gateway and agent containers, runs
+      # every case with this engine, and cleans up. The agent image built
+      # above is used as is.
+      - name: SSH gateway tests
+        run: |
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          gateway/tests/run.sh
