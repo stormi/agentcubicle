@@ -7,6 +7,7 @@
 #
 # Usage:
 #   agentcubicle setup [--clear] [--claude]               # Build base image; --claude adds Claude Code
+#   agentcubicle setup --gateway [--gateway-dir DIR]      # Also build the SSH gateway image
 #   agentcubicle check [--img IMAGE]                     # Inspect image for required tools
 #   agentcubicle list [--name NAME]                      # List containers
 #   agentcubicle shell [--name NAME]                     # Shell into running container
@@ -93,6 +94,9 @@ WORKDIR="$(pwd)"
 # Host-side agentcubicle config (packages, install.sh, update-check cache). It
 # is never mounted into a container.
 USER_CONFIG_DIR="$HOME/.config/agentcubicle"
+# setup --gateway / --gateway-dir DIR: also build the SSH gateway image.
+SETUP_GATEWAY=false
+GATEWAY_DIR_ARG=""
 CONTAINER_PROJECT_DIR="/home/user/project"
 COMMIT_TARGET="agentcubicle"
 EXTRA_MOUNTS=()
@@ -351,7 +355,7 @@ MAILBOX_MEMORY_EOF
 
 # Usage lines, shared by --help and the argument errors.
 USAGE_RUN="agentcubicle <opencode|claude> [options...] [--] [tool args...]"
-USAGE_SETUP="agentcubicle setup [--clear] [--claude]"
+USAGE_SETUP="agentcubicle setup [--clear] [--claude] [--gateway] [--gateway-dir DIR]"
 USAGE_CHECK="agentcubicle check [--img IMAGE]"
 USAGE_LIST="agentcubicle list [--name NAME]"
 USAGE_SHELL="agentcubicle shell [--name NAME]"
@@ -623,6 +627,7 @@ REQUIRED_PACKAGES=(
   "nmap"
   "nodejs:node"
   "npm"
+  "openssh-client:ssh"
   "passt"
   "patch"
   "perl"
@@ -652,6 +657,114 @@ _pkg_to_bin() {
 
 # Default image for `check` and run
 IMAGE="$COMMIT_TARGET"
+
+# The SSH gateway's container and image. The names can only be changed by the
+# test hooks AGENTCUBICLE_TEST_GATEWAY_NAME and AGENTCUBICLE_TEST_GATEWAY_IMAGE
+# (gateway/tests/run.sh), so that tests never touch the user's gateway.
+GATEWAY_NAME="${AGENTCUBICLE_TEST_GATEWAY_NAME:-ac-ssh-gateway}"
+GATEWAY_IMAGE="${AGENTCUBICLE_TEST_GATEWAY_IMAGE:-agentcubicle-ssh-gateway}"
+if [[ "$ENGINE" == podman && "$GATEWAY_IMAGE" != */* ]]; then
+  GATEWAY_IMAGE="localhost/$GATEWAY_IMAGE"
+fi
+
+# Sets GATEWAY_STATE to "running" or "stopped" when the gateway container
+# exists and belongs to this user, or to "" when there is none. Exits with an
+# error when one exists that belongs to another user, which happens on a
+# rootful docker daemon shared by several users, where the name is global.
+# The name filter is anchored: a plain name= filter matches substrings, and
+# agent containers of a project called ssh-gateway are ac-ssh-gateway-<hex>.
+# Exits with an error, the engine's on stderr, when the engine cannot list
+# containers (daemon stopped, no access to its socket).
+GATEWAY_STATE=""
+_gateway_check() {
+  local line owner
+  GATEWAY_STATE=""
+  if ! line="$($ENGINE ps -a --filter "name=^${GATEWAY_NAME}\$" --format '{{.State}}')"; then
+    echo "Error: $ENGINE could not list containers, so the SSH gateway's state is unknown." >&2
+    exit 1
+  fi
+  line="${line%%$'\n'*}"
+  [[ -n "$line" ]] || return 0
+  owner="$($ENGINE inspect -f '{{index .Config.Labels "agentcubicle.owner-uid"}}' "$GATEWAY_NAME" 2>/dev/null || true)"
+  if [[ "$owner" != "$(id -u)" ]]; then
+    echo "Error: a container named $GATEWAY_NAME exists but does not belong to you (owner UID: ${owner:-unknown})." >&2
+    echo "On a container engine shared by several users, only one of them can run the SSH gateway." >&2
+    exit 1
+  fi
+  case "${line,,}" in
+    running*|up*) GATEWAY_STATE=running ;;
+    *) GATEWAY_STATE=stopped ;;
+  esac
+}
+
+# Where the gateway's sources are: --gateway-dir, else gateway/ next to the
+# script, found through symlinks.
+_gateway_src_dir() {
+  local script dir
+  if [[ -n "$GATEWAY_DIR_ARG" ]]; then
+    if [[ ! -f "$GATEWAY_DIR_ARG/Containerfile" ]]; then
+      echo "Error: --gateway-dir $GATEWAY_DIR_ARG has no Containerfile." >&2
+      exit 1
+    fi
+    (cd "$GATEWAY_DIR_ARG" && pwd -P)
+    return
+  fi
+  script="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
+  [[ -n "$script" ]] || script="${BASH_SOURCE[0]}"
+  dir="$(cd "$(dirname "$script")" && pwd -P)/gateway"
+  if [[ ! -f "$dir/Containerfile" ]]; then
+    echo "Error: the SSH gateway sources are not next to this script (looked for $dir/Containerfile)." >&2
+    echo "Point to them with --gateway-dir DIR (the gateway/ directory of an agentcubicle checkout)." >&2
+    exit 1
+  fi
+  printf '%s\n' "$dir"
+}
+
+_sha256() { sha256sum 2>/dev/null || shasum -a 256; }
+
+# Hash of the gateway's build context (file names and contents, tests left
+# out), stored on the image as a label, so setup can tell when it changed.
+_gateway_context_hash() {
+  local f
+  (
+    cd "$1" || exit 1
+    find . -path ./tests -prune -o -name __pycache__ -prune -o -type f -print | LC_ALL=C sort | while IFS= read -r f; do
+      printf '%s %s\n' "$f" "$(_sha256 < "$f" | cut -d' ' -f1)"
+    done
+  ) | _sha256 | cut -d' ' -f1
+}
+
+# setup --gateway: build the gateway image when it is missing, when its sources
+# changed, or with --clear. Never done by a plain setup, by gateway start, nor
+# by a run: only on request.
+_setup_gateway() {
+  local dir hash image_hash
+  dir="$(_gateway_src_dir)"
+  hash="$(_gateway_context_hash "$dir")"
+  if $CLEAR; then
+    $ENGINE image rm -f "$GATEWAY_IMAGE" >/dev/null 2>&1 || true
+  fi
+  image_hash="$($ENGINE image inspect -f '{{index .Config.Labels "agentcubicle.gateway-context"}}' "$GATEWAY_IMAGE" 2>/dev/null || true)"
+  if [[ -n "$image_hash" && "$image_hash" == "$hash" ]]; then
+    echo "Image $GATEWAY_IMAGE is ready."
+    return 0
+  fi
+  if [[ -n "$image_hash" ]]; then
+    echo "Rebuilding $GATEWAY_IMAGE from $dir (its sources changed) ..."
+  else
+    echo "Building $GATEWAY_IMAGE from $dir ..."
+  fi
+  if ! $ENGINE build ${NO_CACHE_ARGS[@]+"${NO_CACHE_ARGS[@]}"} --label "agentcubicle.gateway-context=$hash" \
+    -t "$GATEWAY_IMAGE" -f "$dir/Containerfile" "$dir"; then
+    echo "Error: building $GATEWAY_IMAGE failed." >&2
+    exit 1
+  fi
+  echo "Done. Image $GATEWAY_IMAGE is ready."
+  _gateway_check
+  if [[ "$GATEWAY_STATE" == running ]]; then
+    echo "The running gateway still uses the previous image: run 'agentcubicle gateway restart' to switch."
+  fi
+}
 
 # Generate unique container name: ac-<project>-<random>
 _generate_name() {
@@ -718,6 +831,13 @@ _note_install_skipped() {
   echo "Note: $USER_INSTALL_FILE only runs when the image is built; use 'setup --clear' to apply changes to it."
 }
 
+_note_ssh_missing() {
+  local cmd="setup --clear"
+  $IMAGE_LACKS_SSH || return 0
+  if $HAS_CLAUDE || $INSTALL_CLAUDE; then cmd+=" --claude"; fi
+  echo "Note: $COMMIT_TARGET was built before the SSH gateway existed (it lacks ssh, nc or its ssh_config.d include), so --host runs fail with it; rebuild it with 'agentcubicle $cmd'."
+}
+
 # Hash of the user's package names (order- and binary-independent), stored on
 # the image as a label so setup can tell when the list has changed. Empty when
 # there are no user packages, which matches images built before this existed.
@@ -750,6 +870,19 @@ if [[ "$COMMAND" == "setup" ]]; then
       --claude)
         EXTRA_ARGS+=("--claude")
         shift
+        ;;
+      --gateway)
+        SETUP_GATEWAY=true
+        shift
+        ;;
+      --gateway-dir)
+        if [[ $# -lt 2 || -z "$2" ]]; then
+          echo "Error: --gateway-dir needs a DIR." >&2
+          exit 1
+        fi
+        SETUP_GATEWAY=true
+        GATEWAY_DIR_ARG="$2"
+        shift 2
         ;;
       *)
         echo "Error: unknown argument '$1' for setup."
@@ -1014,6 +1147,17 @@ if [[ "$COMMAND" == "setup" ]]; then
     fi
   done
 
+  # Checked before anything is built: the gateway's sources must be found,
+  # and --clear would remove the image of a running gateway from under it.
+  if $SETUP_GATEWAY; then
+    _gateway_src_dir >/dev/null
+    _gateway_check
+    if $CLEAR && [[ "$GATEWAY_STATE" == running ]]; then
+      echo "Error: the SSH gateway is running; run 'agentcubicle gateway stop' first, then setup --gateway --clear again." >&2
+      exit 1
+    fi
+  fi
+
   # Remove existing image first if --clear is set. podman image rm -f also
   # removes every container using the image, running sessions included, so
   # refuse while any exist. Docker only untags an image that a container still
@@ -1042,13 +1186,23 @@ if [[ "$COMMAND" == "setup" ]]; then
   NEEDS_CLAUDE=false
   NEEDS_USER_PKGS=false
   HAS_CLAUDE=false
+  IMAGE_LACKS_SSH=false
 
   _read_user_packages
   USER_PKGS_HASH="$(_user_packages_hash)"
 
   if $ENGINE image inspect "$COMMIT_TARGET" >/dev/null 2>&1; then
-    if $ENGINE run --entrypoint sh --rm "$COMMIT_TARGET" -c "test -x /home/user/.local/bin/claude" 2>/dev/null; then
+    # One container for both checks. An image built before the SSH gateway
+    # existed lacks what --host needs, and only a rebuild adds it.
+    IMAGE_HAS="$($ENGINE run --entrypoint sh --rm "$COMMIT_TARGET" -c \
+      'test -x /home/user/.local/bin/claude && echo claude
+       command -v ssh >/dev/null && command -v nc >/dev/null &&
+         test -f /etc/ssh/ssh_config.d/agentcubicle.conf && echo ssh' 2>/dev/null || true)"
+    if grep -qx claude <<<"$IMAGE_HAS"; then
       HAS_CLAUDE=true
+    fi
+    if ! grep -qx ssh <<<"$IMAGE_HAS"; then
+      IMAGE_LACKS_SSH=true
     fi
 
     IMAGE_PKGS_HASH="$($ENGINE image inspect -f '{{index .Config.Labels "agentcubicle.user-packages"}}' "$COMMIT_TARGET" 2>/dev/null || true)"
@@ -1067,6 +1221,8 @@ if [[ "$COMMAND" == "setup" ]]; then
         echo "Claude Code is also installed."
       fi
       _note_install_skipped
+      _note_ssh_missing
+      if $SETUP_GATEWAY; then _setup_gateway; fi
       exit 0
     fi
   else
@@ -1111,6 +1267,7 @@ ARG PACKAGES
 ARG INSTALL_CLAUDE
 ARG USER_INSTALL_B64
 RUN apk add --no-cache $PACKAGES bash libgcc libstdc++ ripgrep shadow
+RUN mkdir -p /etc/ssh/ssh_config.d && printf '%s\n' 'Include /run/ac-ssh/ssh_config' > /etc/ssh/ssh_config.d/agentcubicle.conf
 RUN git lfs install --system --skip-repo
 RUN addgroup -g 1000 user 2>/dev/null || true
 RUN adduser -u 1000 -G user -D -h /home/user user 2>/dev/null || true
@@ -1178,8 +1335,10 @@ EOF
   # Claude): install.sh did not run.
   if ! $NEEDS_BASE; then
     _note_install_skipped
+    _note_ssh_missing
   fi
 
+  if $SETUP_GATEWAY; then _setup_gateway; fi
   exit 0
 fi
 

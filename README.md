@@ -317,8 +317,12 @@ Builds the `agentcubicle` image on top of `ghcr.io/anomalyco/opencode` with a fu
 |-------------|--------------------------------------------------------------|
 | `--clear`   | Force rebuild, removing any existing `agentcubicle` image |
 | `--claude`  | Ensure Claude Code is installed; if missing, build on top of the current image |
+| `--gateway` | Also build the SSH gateway image, `agentcubicle-ssh-gateway`, from the `gateway/` directory next to the script (found through symlinks). Rebuilt only when its sources changed, or with `--clear` |
+| `--gateway-dir D` | Same, from directory `D`, which must hold a `Containerfile`; implies `--gateway`. For a script installed on its own, without `gateway/` next to it |
 
 `setup` does not require a tool argument. It always builds the base image with dev tools. `--claude` adds Claude Code as a separate layer on top of whatever image already exists; it does not rebuild the base from scratch.
+
+The SSH gateway image is only built on request, by `setup --gateway`: a plain `setup` never builds it, and neither do runs. It carries a label with a hash of its sources, so `setup --gateway` says "is ready" when nothing changed. A rebuilt image takes effect when the gateway is restarted. `setup --gateway --clear` refuses while the gateway runs: stop it first.
 
 `--clear` while containers from the image exist: with Docker it goes ahead and lists them. They keep running on the old image until they exit, and only containers started afterwards get the rebuilt one. With Podman it refuses and lists them, because removing the image there also removes every container using it, running sessions included. Exit the running ones, run `agentcubicle cleanup` for stopped ones, then retry.
 
@@ -600,7 +604,7 @@ The following packages are installed in the `agentcubicle` image:
 | **Debuggers**| `gdb`, `gdb-dashboard`, `cgdb`, `valgrind`, `strace`                                                                                                           |
 | **Git**      | `git`, `git-lfs`, `gh`                                                                                                                                         |
 | **CLI tools**| `bat`, `diffutils`, `file`, `fzf`, `jq`, `lsof`, `patch`, `perl`, `sqlite`, `shellcheck`, `tree`                                                              |
-| **Network**  | `curl`, `curlie`, `httpie`, `nmap`, `netcat-openbsd`, `tcpdump`, `wrk`                                                                                         |
+| **Network**  | `curl`, `curlie`, `httpie`, `nmap`, `netcat-openbsd`, `openssh-client`, `tcpdump`, `wrk`                                                                       |
 | **Languages**| `lua5.4`, `luajit`, `nodejs`, `python3`, `py3-pip`, `uv`                                                                                                       |
 | **Containers**| `podman`, `crun`, `fuse-overlayfs`, `passt`, `shadow-uidmap` (used with `--nested-containers`) |
 | **System**   | `htop`, `tmux`, `bash`, `tzdata`, `ncurses-terminfo`                                                                                                           |

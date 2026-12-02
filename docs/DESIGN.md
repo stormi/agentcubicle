@@ -1236,6 +1236,39 @@ sessions cleanly and unlinks the sockets, but keeps the grant records; at
 the next start it sweeps, then recreates the sockets of the remaining
 grants at the same paths, unlinking stale socket files first.
 
+### The images
+
+The gateway's code is a separate Python program in the repository, not
+embedded in the bash script: Python inside the script was not wanted, even
+at the cost of the single-file install. How releases ship `gateway/` is left
+for later; meanwhile `setup --gateway-dir DIR` covers a script installed on
+its own. The script otherwise finds `gateway/` next to itself, resolving its
+own path through symlinks.
+
+The gateway image is built only on request, by `setup --gateway`, never by a
+plain `setup`, by starting the gateway, or by a run: building it on the
+first run that needs it, or in every `setup`, were both dropped. A prebuilt
+image from a registry was dropped too, since users would run, next to their
+keys, an image they did not build. Like the `agentcubicle.user-packages`
+label of the main image, the gateway image carries a hash of its build
+context (`agentcubicle.gateway-context`: file names and contents, `tests/`
+left out, since the tests are mounted rather than built in), and `setup
+--gateway` rebuilds only when it differs, or with `--clear`. asyncssh and
+OpenSSL fixes therefore only arrive with a rebuild, which is why the
+gateway's status shows the image's age. `setup --gateway --clear` refuses
+while the gateway runs, before touching any image, as `setup --clear` does
+for containers using the main image under podman.
+
+In the agent image, `openssh-client` is a required package (`check` reports
+it), and `/etc/ssh/ssh_config.d/agentcubicle.conf` holds `Include
+/run/ac-ssh/ssh_config`, the file the gateway generates in the agent's socket
+directory. Alpine's `ssh_config` includes `ssh_config.d/*.conf` (so the
+`.conf` suffix is needed), and OpenSSH silently skips an `Include` of a
+missing file, so it costs nothing in runs without hosts. Nothing is written
+to the agent's home on either engine path, so there is nothing for `commit`
+to bake into the image. An image built before this does not get it from a
+plain `setup`, only from `setup --clear`.
+
 ### Tests
 
 `gateway/tests/run.sh` sets up everything with containers (sshd targets,

@@ -19,8 +19,10 @@
 
 set -uo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 GW_SRC="$(dirname "$HERE")"
+REPO="$(dirname "$GW_SRC")"
+AC="$REPO/agentcubicle"
 
 ENGINE="${AGENTCUBICLE_ENGINE:-}"
 if [[ -z "$ENGINE" ]]; then
@@ -45,7 +47,14 @@ LOCALHOST=""
 GW_IMG="${LOCALHOST}$P-gateway"
 TARGET_IMG="${LOCALHOST}$P-target"
 AGENT_IMG="${LOCALHOST}$P-agent"
+MAIN_IMG="${LOCALHOST}agentcubicle"
 GW="$P-gateway"
+# Test hooks of the agentcubicle script: its gateway image and container get
+# this run's names, so the user's are never touched.
+export AGENTCUBICLE_TEST_GATEWAY_IMAGE="$P-gateway"
+export AGENTCUBICLE_TEST_GATEWAY_NAME="$GW"
+export AGENTCUBICLE_NO_UPDATE_CHECK=1
+export AGENTCUBICLE_ENGINE="$ENGINE"
 
 PASSED=0
 FAILED=0
@@ -106,7 +115,17 @@ AGENT_UID=1000
 [[ "$ENGINE" == docker ]] && AGENT_UID="$(id -u)"
 
 echo "Engine: $ENGINE; building the test images ..."
-build "$GW_IMG" "$GW_SRC" -f "$GW_SRC/Containerfile"
+# The agent image is the user's: built if missing (as CI does first), never
+# removed. The gateway image is built by agentcubicle itself, under this
+# run's name.
+if ! $ENGINE image inspect "$MAIN_IMG" >/dev/null 2>&1; then
+  "$AC" setup || { echo "run.sh: cannot build $MAIN_IMG" >&2; exit 1; }
+fi
+if ! "$AC" setup --gateway >"$OUT/setup1.out" 2>&1; then
+  cat "$OUT/setup1.out" >&2
+  echo "run.sh: agentcubicle setup --gateway failed" >&2
+  exit 1
+fi
 mkdir -p "$WORK/target-ctx" "$WORK/agent-ctx"
 cat >"$WORK/target-ctx/Containerfile" <<'EOF'
 FROM docker.io/library/alpine:3.22
@@ -163,7 +182,7 @@ fi
 
 gw_ping() { $ENGINE exec "$GW" gatewayctl ping >/dev/null 2>&1; }
 start_gateway() {
-  $ENGINE run -d --rm --name "$GW" --label "acgwtest=$P" "${GW_ARGS[@]}" \
+  $ENGINE run -d --rm --name "$GW" --label "acgwtest=$P" --label "agentcubicle.owner-uid=$(id -u)" "${GW_ARGS[@]}" \
     -v "$CFG:/config:ro" -v "$STATE:/state" -v "$RUNDIR:/run/gw" "$GW_IMG" >/dev/null || return 1
   wait_until 10 gw_ping
 }
@@ -304,6 +323,33 @@ fi
 
 echo "Running the integration cases ..."
 
+# --- setup --gateway --------------------------------------------------------------
+
+check "setup --gateway builds the image, labelled with its sources' hash" bash -c \
+  "grep -q 'Building $GW_IMG from $GW_SRC' '$OUT/setup1.out' && [[ -n \"\$($ENGINE image inspect -f '{{index .Config.Labels \"agentcubicle.gateway-context\"}}' '$GW_IMG')\" ]]"
+"$AC" setup --gateway >"$OUT/last.out" 2>"$OUT/last.err"
+check "setup --gateway with unchanged sources does not rebuild" bash -c "grep -qx 'Image $GW_IMG is ready.' '$OUT/last.out' && ! grep -q Building '$OUT/last.out'"
+cp -r "$GW_SRC" "$WORK/gwcopy"
+touch "$WORK/gwcopy/tests/new-test-file"
+"$AC" setup --gateway-dir "$WORK/gwcopy" >"$OUT/last.out" 2>"$OUT/last.err"
+check "a change under tests/ does not rebuild" grep -qx "Image $GW_IMG is ready." "$OUT/last.out"
+echo "# changed" >>"$WORK/gwcopy/Containerfile"
+"$AC" setup --gateway-dir "$WORK/gwcopy" >"$OUT/last.out" 2>"$OUT/last.err"
+check "setup --gateway-dir DIR rebuilds when the sources changed" bash -c "grep -q 'Rebuilding $GW_IMG from $WORK/gwcopy (its sources changed)' '$OUT/last.out' && grep -q '^Done' '$OUT/last.out'"
+mkdir -p "$WORK/bin" "$WORK/alone"
+ln -s "$AC" "$WORK/bin/agentcubicle"
+"$WORK/bin/agentcubicle" setup --gateway >"$OUT/last.out" 2>"$OUT/last.err"
+check "the script finds gateway/ through a symlink" grep -q "Rebuilding $GW_IMG from $GW_SRC" "$OUT/last.out"
+cp "$AC" "$WORK/alone/agentcubicle"
+"$WORK/alone/agentcubicle" setup --gateway >"$OUT/last.out" 2>"$OUT/last.err"
+check "a script installed alone says where it looked, and about --gateway-dir" bash -c "grep -q 'looked for $WORK/alone/gateway/Containerfile' '$OUT/last.err' && grep -q -- --gateway-dir '$OUT/last.err' && ! grep -q 'is ready' '$OUT/last.out'"
+"$AC" setup --gateway-dir "$WORK/nope" >"$OUT/last.out" 2>"$OUT/last.err"
+check "--gateway-dir without a Containerfile is refused" has "$OUT/last.err" "--gateway-dir $WORK/nope has no Containerfile"
+check "the agent image has ssh and the ssh_config.d include" "$ENGINE" run --rm --entrypoint sh "$MAIN_IMG" -c \
+  'command -v ssh >/dev/null && grep -qx "Include /run/ac-ssh/ssh_config" /etc/ssh/ssh_config.d/agentcubicle.conf && ssh -G xcp1 >/dev/null 2>&1'
+"$AC" check >"$OUT/last.out" 2>"$OUT/last.err"
+check "check reports openssh-client" grep -q "✓ openssh-client" "$OUT/last.out"
+
 # --- The gateway on its own ---------------------------------------------------
 
 check "gateway starts and answers gatewayctl ping" start_gateway
@@ -332,6 +378,31 @@ check "the agent's known_hosts holds the gateway's key under each name" \
   has "$ADIR/known_hosts" "xcp1 $(cut -d' ' -f1-2 <<<"$($ENGINE exec "$GW" python3 -c 'import asyncssh; print(asyncssh.read_private_key("/state/gateway_host_key").export_public_key().decode())')")"
 grant "$B" vm2
 check "a second agent gets its own directory" test -S "$RUNDIR/agents/$(id_of "$B")/vm2.sock"
+# As the agent runs: ssh refuses an included config file that belongs to
+# neither root nor the user running it (under docker, the user is renumbered
+# to the host UID first, as agentcubicle does).
+if [[ "$ENGINE" == podman ]]; then
+  "$ENGINE" run --rm --entrypoint sh -v "$ADIR:/run/ac-ssh:ro" --security-opt label=disable "$MAIN_IMG" \
+    -c 'ssh -G xcp1' >"$OUT/last.out" 2>"$OUT/last.err"
+else
+  "$ENGINE" run --rm --entrypoint sh -v "$ADIR:/run/ac-ssh:ro" -e "HOST_UID=$(id -u)" "$MAIN_IMG" \
+    -c 'usermod -u "$HOST_UID" user && su -s /bin/sh -c "ssh -G xcp1" user' >"$OUT/last.out" 2>"$OUT/last.err"
+fi
+check "in the agent image, ssh -G shows the gateway's ProxyCommand" grep -q '^proxycommand .*/run/ac-ssh/xcp1.sock' "$OUT/last.out"
+
+# setup --gateway --clear must refuse while the gateway runs, before touching
+# any image: a guard engine refuses image removals and builds, in case it does not.
+mkdir -p "$WORK/guard"
+cat >"$WORK/guard/$ENGINE" <<EOF
+#!/bin/sh
+case "\$1 \$2" in
+  "image rm"*|"rmi "*|"build "*) echo "guard: refused \$*" >&2; exit 99 ;;
+esac
+exec "$(command -v "$ENGINE")" "\$@"
+EOF
+chmod +x "$WORK/guard/$ENGINE"
+PATH="$WORK/guard:$PATH" "$AC" setup --gateway --clear >"$OUT/last.out" 2>"$OUT/last.err"
+check "setup --gateway --clear refuses while the gateway runs" bash -c "grep -q \"the SSH gateway is running; run 'agentcubicle gateway stop' first\" '$OUT/last.err' && ! grep -q guard: '$OUT/last.err'"
 
 # --- Relaying -------------------------------------------------------------------
 
