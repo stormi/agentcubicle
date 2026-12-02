@@ -1007,3 +1007,241 @@ reassign files that belong to the subordinate range. Only the volume's top
 directory is chowned there, and the image creates it owned by UID 1000 so a
 new volume starts with that owner under podman.
 
+
+## SSH gateway
+
+Lets an agent SSH into test machines the user grants it for a run, without
+the agent ever holding a key, nor a socket that can sign with one. A separate
+container, the gateway, holds the keys, and only connects an agent to a host
+that the host-side config defines and the agent's run was given. Restriction
+is per host only: once granted, the agent gets a normal SSH session there
+(shell, pty, commands, scp, sftp, rsync), with no filtering of commands.
+
+### What it controls, and what it does not
+
+The agent container is on the engine's default network: it already reaches
+anything the host reaches, including the SSH port of hosts it was not
+granted. What it lacks there is a credential, so the gateway controls
+credentials, not reachability.
+
+A grant on a host where the agent gets a shell is durable. With root there,
+the agent can add a key of its own to `authorized_keys` and connect
+directly, past the audit log and after the grant ends. The gateway limits
+*which* hosts an agent can reach this way, not *for how long*. The header of
+the agent's `ssh_config` asks it not to create keys; a nudge, not a
+guarantee.
+
+Hopping from a granted host to another one through the gateway's
+credentials is not possible: the key never leaves the gateway, nothing is
+written to the target, and agent forwarding is refused. Hopping through the
+granted host itself is (a shell there can run `ssh`, `curl`, ...), so not
+holding a key is enough only if granted hosts hold no credentials to other
+hosts. Root on one XCP-ng pool member controls the whole pool through XAPI.
+
+### Shape: a proxy that terminates the agent's session
+
+The agent cannot do end-to-end SSH with a target without a way to sign for
+the target's authorized key, so the gateway terminates the agent's session
+and opens its own to the target, relaying between the two. It is a Python
+program on asyncssh (`gateway/ssh-gateway.py`), in an Alpine image built from
+`gateway/Containerfile`: asyncssh covers both sides (a server that skips
+authentication, a client that authenticates with the key, relaying of
+channels and requests) with no compile step. A Go proxy would do the same
+with a compile stage; plain OpenSSH (`sshd -i` per connection with a
+`ForceCommand` running `ssh`) needs no code but has more moving parts and two
+layers of pty, and stays the fallback if asyncssh falls short.
+
+- **One unix socket per granted host, per agent**, in a socket directory of
+  that agent's own. The gateway knows which agent and which host each
+  socket stands for; the agent cannot name a destination. No network
+  between containers, so nothing engine-specific.
+- **One target connection per agent connection**, opened while the agent
+  authenticates, so a failure can still be reported as an authentication
+  banner. Every session on the agent's connection (several with
+  `ControlMaster`) becomes a session on the target connection. When either
+  side closes, the gateway closes the other: a `ControlMaster` connection
+  does not stay up with nothing behind it.
+- **No authentication between agent and gateway**: being able to open the
+  socket is the authorization. The user name is checked against the
+  configured one, and a mismatch is refused ("xcp1 is reached as root, not
+  admin.") rather than silently switched.
+- **Allowlist.** Only `session` channels are accepted, and within them only
+  `pty-req`, `env`, `shell`, `exec`, `subsystem`, `window-change`, `signal`
+  and `break`. TCP and unix forwarding in both directions, `tun`/`tap`,
+  agent and X11 forwarding, and anything added to the protocol later are
+  refused. Forwarding is answered "administratively prohibited" (asyncssh's
+  default reads "Connection refused"), which says it is a policy. Refusing
+  it is a simplification (the gateway relays sessions only, and everything
+  goes through the audit log as a session), not a security control: a shell
+  on a granted host can open connections from there anyway.
+- **The target is as untrusted as the agent**: the agent has root there and
+  can replace `sshd`, and an impostor can answer for a `warn` or `off` host.
+  On the client side, no channel opened by the target is accepted
+  (`forwarded-tcpip`, X11, agent), global requests from it are ignored
+  (including `hostkeys-00@openssh.com` host key updates), and only replies
+  to relayed requests come back. asyncssh does this by default as long as
+  the gateway sets up no remote forwarding, X11, agent forwarding or host
+  key update handler, and passes `config=None`; a test target that tries
+  all of these checks it.
+
+### Host keys
+
+Each `hosts` line names one of four modes; there is no default, so `warn` or
+`off` is never picked by omission.
+
+- **`accept-new`**: the first key seen is stored, a change refuses ("host key
+  of xcp1 changed; ask the user to run agentcubicle host forget xcp1 if the
+  machine was reinstalled"). Learned keys are stored under the config name,
+  not the address, so a host that changes address keeps its check. asyncssh
+  has no such mode. On a first connection the gateway connects without a
+  check, then stores the key the connection presented, under the lock
+  (below); a key stored meanwhile by a concurrent first connection that
+  differs refuses. Later connections pass the stored key to asyncssh as the
+  only trusted one, which also restricts the host key algorithm to that
+  key's. (The design first fetched the key with a separate
+  `get_server_host_key` connection, then connected with it pinned; using the
+  key of the connection itself does the same in one connection and leaves no
+  window for the key to change between the two. Either way the first contact
+  is trust on first use, and the signature the gateway sends is bound to
+  that connection, so an impostor cannot reuse it.)
+- **`pin`**: the key is given in the config's `known_hosts`, by name; any
+  other refuses, with a message that says `host forget` would not help.
+- **`warn`**: for machines reinstalled so often that `accept-new` would block
+  the agent on `host forget` every time (or lock it out when it reinstalls
+  the machine itself). A changed key never refuses, but the new key is
+  stored, the change goes to the audit log, and the agent is told with a
+  banner, which `ssh` prints even when the login succeeds (not with `-q`):
+  the agent usually knows whether it just reinstalled the machine.
+- **`off`**: no check, nothing stored, nothing said; only the audit log notes
+  per connection that the key was not checked. `warn` covers the frequent
+  reinstall case while still reporting changes, so `off` should almost never
+  be needed, and output from such a host cannot be trusted.
+
+Authentication stays by public key in every mode, so an impostor can see
+the session but neither steal the key nor reuse the login elsewhere.
+
+### Config
+
+Host-side, in `~/.config/agentcubicle/ssh/`, its own directory so the gateway
+gets it with one read-only mount without seeing the rest of
+`~/.config/agentcubicle/`, and never under `.agentcubicle/`, which the agent
+can write (see "Nested containers" for the same reasoning). It holds
+`hosts`, `keys/` and `known_hosts` (pinned keys). `hosts` uses a line format
+like `packages`: `name user@address[:port] key=NAME hostkey=MODE`.
+
+- Names: letters, digits, `.`, `_`, `-`, 32 characters at most (they end up
+  in socket paths, limited to 108 bytes). Addresses: host name, IPv4, or
+  IPv6 in brackets; host names are resolved inside the gateway container.
+- An invalid line only affects its own host: `grant` fails with the line
+  number when a requested name is affected, and a connection to a host
+  whose line became invalid after the grant gets the reason as a banner.
+- Everything is read per connection: removing a host, or changing its
+  address or key, applies to the next connection of every agent without a
+  restart, and open connections to a host whose line or key file changed
+  or disappeared are closed (checked on each new connection and every 5 s).
+- The gateway holds one key, possibly several, chosen per host with
+  `key=NAME`. Keys are unencrypted, since the gateway runs detached with no
+  agent; a key file readable by group or others is refused.
+
+What the gateway writes lives in `~/.local/state/agentcubicle/ssh/` (honoring
+`XDG_STATE_HOME`): its own ed25519 host key, generated on first start and
+kept so a restart changes nothing for the agents; the learned
+`known_hosts`; the audit log; and `gateway.err`, where its stdout and stderr
+go (the container runs with `--rm`, so nothing is lost). The learned
+`known_hosts` is read on each connection and written atomically (temporary
+file, then rename) under a lock on a separate `known_hosts.lock`, since the
+rename replaces the inode a lock on `known_hosts` itself would be on. Waiting
+on that lock goes to a thread: one process serves every agent, so nothing
+may block its event loop.
+
+### Audit log
+
+`gateway.log`, one JSON object per line: time, agent container, host, event
+(connect, shell, exec with its command line, subsystem, refusals, host key
+learned, changed or not checked, exit status or signal, disconnect, and the
+grants). JSON escaping keeps a command line with a newline from forging a
+record under another agent's name. A command line is cut at 4 KB, with its
+full length in its own field, so an agent cannot fill the disk with large
+requests. Environment variables are logged by name only, since values sent
+with `SetEnv` can be secrets. Not recorded: what happens inside a shell or an
+sftp session. Rotated past 10 MB, also while running, keeping one previous
+file.
+
+### Robustness
+
+Found with a throwaway prototype, and each covered by a test:
+
+- **Session start failures are reported**, never dropped: the agent's
+  `shell`/`exec`/`subsystem` request is accepted before the target's session
+  exists, so when opening it fails (an unknown subsystem, say), the gateway
+  writes the reason to the session's stderr, prefixed `agentcubicle
+  gateway:`, and ends it with status 255, as `ssh` does for its own errors.
+  The same goes for errors after authentication (lost target, revoked grant,
+  changed config line).
+- **Timeouts and keepalives**: 10 s to connect to a target, well under the 30 s
+  the gateway gives an agent to authenticate (asyncssh's default is 120 s),
+  so a banner can still be sent; keepalives to the target every 15 s, 3
+  missed closing it, for a machine that loses power and sends nothing.
+- **Backpressure in both directions**: writes honour asyncssh's
+  `pause_writing`/`resume_writing` and reading on the other side is paused
+  accordingly, so a slow side (a multi-GB `scp`) does not make the shared
+  gateway buffer without limit. What the agent sends before the target's
+  session is open is held back the same way. (asyncssh resumes reading
+  right after `session_started()`, so pausing there is undone; the first
+  data that arrives pauses it instead.)
+- Client options on the target side are explicit: only the host's key, no
+  agent, no client config file (asyncssh reads `~/.ssh/config` by default),
+  public key authentication only. A session's environment is passed on as a
+  plain `dict`; with an empty `TERM` a pty is requested with
+  `request_pty="force"`; data is binary (`encoding=None`) on both sides;
+  exit status and exit signals are both relayed.
+- At most 32 connections at once per agent, so one agent cannot exhaust the
+  gateway's descriptors or a target's `MaxStartups`. Every byte is decrypted
+  and re-encrypted in the one process, so one agent's large transfer slows
+  the others; accepted.
+
+### Grants and the control channel
+
+Grants are made with `gatewayctl` (`grant [--keep-dir] CONTAINER HOST...`,
+`revoke CONTAINER`, `status`, `sweep`, `ping`), run with `engine exec` in the
+gateway container. It talks to the gateway process over a unix socket on the
+container's own `/tmp`, so the control channel only exists inside the
+gateway container: no agent can reach it, and the host needs no `socat` or
+`nc`. Requests and replies are one JSON line each.
+
+The runtime directory (`/run/gw` in the container) holds, per agent,
+`agents/<id>/` (its sockets, `ssh_config` and `known_hosts`, the only part
+mounted into that agent), `grants/<id>` (the container name, hosts and
+`keep_dir` flag, as JSON) and `locks/<id>.lock`. `<id>` is the first 16 hex
+characters of the SHA-256 of the container name, short enough for socket
+paths. A grant tied to another container name in an existing record is
+refused; a grant for the same name replaces the old one, never adds to it.
+Directories are mode 700 and sockets 600, so other host users cannot connect.
+
+A grant is tied to its run's lifetime by the lock, which the run takes
+before `grant` and holds until after `revoke`. The gateway revokes every
+grant whose lock is free: at start (runs can end while it is stopped), every
+5 s, and at each `grant`, `revoke`, `status` and `sweep`. The sweep takes the
+lock and holds it while revoking: testing it and revoking after releasing it
+would let a new run with the same name grant in between and lose its fresh
+grant. Lock files are never unlinked (unlinking a lock file is racy). `grant`
+itself refuses when no one holds the lock, since the next sweep would revoke
+such a grant at once. Revoking closes the agent's open connections and
+sockets and removes its files; with `--keep-dir` the directory is emptied but
+kept, since a kept container's mount source must stay.
+
+Stopping the gateway (SIGTERM, which it handles: Python as the init's child
+would otherwise be killed outright) stops accepting, closes the target
+sessions cleanly and unlinks the sockets, but keeps the grant records; at
+the next start it sweeps, then recreates the sockets of the remaining
+grants at the same paths, unlinking stale socket files first.
+
+### Tests
+
+`gateway/tests/run.sh` sets up everything with containers (sshd targets,
+a target that accepts TCP and never answers, one that opens channels towards
+the gateway and sends host key updates, agent containers), runs every case,
+and cleans up, with either engine. `gateway/tests/test_gateway.py` holds the
+unit tests of the parts that need no network (the `hosts` parser, the agent
+id, `ssh_config` generation, audit records), run inside the gateway image
+by `run.sh`. It is the project's first test file outside the CI workflow.
