@@ -17,7 +17,7 @@
 #   agentcubicle share <create NAME [--mailbox]|list|rm NAME>  # Manage named shares (host dirs)
 #   agentcubicle [<command>|<opencode|claude>] --help     # Help for agentcubicle itself
 #   agentcubicle --version                               # Print the agentcubicle version
-#   agentcubicle <opencode|claude> [--mount MOUNT] [--share NAME[:ro|:rw]] [--share-dir PATH[:ro|:rw]] [--env ENV] [--img IMAGE] [--name NAME] [--keep-container] [--readonly] [--] [tool args...]
+#   agentcubicle <opencode|claude> [--mount MOUNT] [--share NAME[:ro|:rw]] [--share-dir PATH[:ro|:rw]] [--host NAME] [--env ENV] [--img IMAGE] [--name NAME] [--keep-container] [--readonly] [--] [tool args...]
 #   agentcubicle claude [--account NAME] [...]           # Use ~/.claude/oauth-token-NAME instead of ~/.claude/oauth-token
 #
 # Examples:
@@ -44,6 +44,7 @@
 #   agentcubicle claude --share xchg
 #   agentcubicle opencode --share xchg:ro
 #   agentcubicle claude --share-dir ~/src/other-project/docs
+#   agentcubicle claude --host xcp1                       # SSH to xcp1 through the SSH gateway
 #   agentcubicle claude -- --model sonnet
 #   agentcubicle claude -- --help                        # Claude Code's own help
 
@@ -136,6 +137,22 @@ _ssh_runtime_dir() {
   SSH_RUNTIME_DIR="$base/agentcubicle/ssh-gateway"
 }
 
+# Sets SSH_RUNTIME_DIR to the directory the gateway container mounts at
+# /run/gw, so that a run uses the gateway's directory even when this shell's
+# XDG_RUNTIME_DIR differs from that of the shell that started the gateway.
+# Falls back to _ssh_runtime_dir (with its argument) when there is no such
+# container; the caller has checked that it belongs to the user.
+_gateway_runtime_dir() {
+  local src
+  src="$($ENGINE inspect -f '{{range .Mounts}}{{if eq .Destination "/run/gw"}}{{.Source}}{{end}}{{end}}' \
+    "$GATEWAY_NAME" 2>/dev/null || true)"
+  if [[ -n "$src" ]]; then
+    SSH_RUNTIME_DIR="$src"
+    return 0
+  fi
+  _ssh_runtime_dir "$@"
+}
+
 _require_linux() {
   if [[ "$(uname -s)" != Linux ]]; then
     echo "Error: $1 is only supported on Linux for now." >&2
@@ -159,6 +176,24 @@ NEW_PROJECT=false
 # the host-side config file decides.
 NESTED=""
 ACCOUNT=""
+# Hosts granted to this run with --host, through the SSH gateway.
+GRANT_HOSTS=()
+
+# Commands run when the script exits, whatever the reason, in the order they
+# were added. The exit status is kept: under set -e, a failing last command
+# in an EXIT trap would replace it.
+EXIT_HANDLERS=()
+_run_exit_handlers() {
+  local rc=$? h
+  for h in ${EXIT_HANDLERS[@]+"${EXIT_HANDLERS[@]}"}; do
+    "$h" || true
+  done
+  exit "$rc"
+}
+_on_exit() {
+  EXIT_HANDLERS+=("$1")
+  trap _run_exit_handlers EXIT
+}
 
 # Named shares: plain host directories under one fixed root, mounted into the
 # containers that opt in with --share NAME[:ro|:rw] at /shares/NAME. They live
@@ -435,6 +470,8 @@ _print_run_help() {
   echo "  --mount SRC:DST[:ro]       Extra bind mount, passed to the engine as -v. Repeatable."
   echo "  --share NAME[:ro|:rw]      Mount named share NAME at /shares/NAME, read-write by default. Repeatable."
   echo "  --share-dir PATH[:ro|:rw]  Mount host directory PATH at /shares/<basename>, read-only by default. Repeatable."
+  echo "  --host NAME                Let the agent SSH into host NAME (defined in ~/.config/agentcubicle/ssh/hosts)"
+  echo "                             through the SSH gateway, without a key. Repeatable."
   echo "  --env VAR[=VALUE]          Extra environment variable. VAR alone takes its value from your"
   echo "                             environment, which keeps secrets off the command line. Repeatable."
   echo "  --keep-container           Keep the container after $1 exits"
@@ -489,7 +526,7 @@ if [[ $# -gt 0 ]]; then
             _print_run_help "$1"
             exit 0
             ;;
-          --name|--img|--mount|--env|--share|--share-dir|--account) HELP_SKIP=true ;;
+          --name|--img|--mount|--env|--share|--share-dir|--host|--account) HELP_SKIP=true ;;
         esac
       done
       ;;
@@ -1116,6 +1153,14 @@ if [[ -z "$COMMAND" ]]; then
         EXTRA_ENVS+=("-e" "$2")
         shift 2
         ;;
+      --host)
+        if [[ $# -lt 2 || ! "$2" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then
+          echo "Error: --host needs a host NAME from ~/.config/agentcubicle/ssh/hosts (letters, digits, '.', '_', '-')." >&2
+          exit 1
+        fi
+        GRANT_HOSTS+=("$2")
+        shift 2
+        ;;
       --keep-container)
         KEEP_CONTAINER=true
         shift
@@ -1504,7 +1549,11 @@ if [[ "$COMMAND" == "cleanup" ]]; then
     if [[ "$GW_OWNER" == "$(id -u)" ]] && $ENGINE exec "$GATEWAY_NAME" gatewayctl sweep 2>/dev/null; then
       CLEANUP_GW_RUNNING=true
     fi
-    _ssh_runtime_dir soft || SSH_RUNTIME_DIR=""
+    if [[ "$GW_OWNER" == "$(id -u)" ]]; then
+      _gateway_runtime_dir soft || SSH_RUNTIME_DIR=""
+    else
+      _ssh_runtime_dir soft || SSH_RUNTIME_DIR=""
+    fi
   fi
   while read -r cid cname; do
     [[ -n "$cid" ]] || continue
@@ -1814,11 +1863,67 @@ if ! $ENGINE image inspect "$IMAGE" >/dev/null 2>&1; then
   exit 1
 fi
 
+# --host: the SSH gateway must be running and belong to the user. Checked
+# before an existing container with the same --name is replaced.
+if [[ ${#GRANT_HOSTS[@]} -gt 0 ]]; then
+  _require_linux "--host"
+  _gateway_check
+  if [[ "$GATEWAY_STATE" != running ]]; then
+    echo "Error: --host needs the SSH gateway, which is not running; start it with: agentcubicle gateway start" >&2
+    exit 1
+  fi
+  _gateway_runtime_dir
+fi
+
 CONTAINER_NAME="${CMD_NAME:-$(_generate_name)}"
 
 # Remove only if a name was explicitly provided (re-use same name)
 if [[ -n "$CMD_NAME" ]]; then
   $ENGINE rm -f "$CONTAINER_NAME" 2>/dev/null || true
+fi
+
+# --host: grant the hosts to this run (see docs/DESIGN.md, "SSH gateway"). The
+# grant is tied to the run by a lock the run holds until it ends: the engine
+# client inherits the descriptor, so the lock stays held while the client
+# runs, even if this script is killed. The gateway revokes the grant of any
+# run whose lock is free. Taken after the rm -f above: removing a container
+# with the same --name makes the old run exit, revoke its grant and release
+# its lock, which this run waits for.
+GATEWAY_LOCK_FD=""
+_gateway_revoke() {
+  local out
+  if ! out="$($ENGINE exec "$GATEWAY_NAME" gatewayctl revoke "$CONTAINER_NAME" 2>&1 {GATEWAY_LOCK_FD}>&-)"; then
+    echo "agentcubicle: could not revoke the SSH gateway's grant to $CONTAINER_NAME (${out:-no answer}); the gateway removes it later." >&2
+  fi
+}
+if [[ ${#GRANT_HOSTS[@]} -gt 0 ]]; then
+  GATEWAY_AGENT_ID="$(printf %s "$CONTAINER_NAME" | _sha256 | cut -c1-16)"
+  mkdir -p "$SSH_RUNTIME_DIR/locks"
+  exec {GATEWAY_LOCK_FD}>>"$SSH_RUNTIME_DIR/locks/$GATEWAY_AGENT_ID.lock"
+  if ! flock -w 10 "$GATEWAY_LOCK_FD"; then
+    echo "Error: another run named $CONTAINER_NAME is still using the gateway." >&2
+    exit 1
+  fi
+  # The EXIT trap also runs on HUP, INT and TERM; these give the right status.
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  _on_exit _gateway_revoke
+  GATEWAY_GRANT_ARGS=()
+  if $KEEP_CONTAINER; then
+    # The kept container's mount source has to stay after the run.
+    GATEWAY_GRANT_ARGS=(--keep-dir)
+  fi
+  if ! GATEWAY_OUT="$($ENGINE exec "$GATEWAY_NAME" gatewayctl grant ${GATEWAY_GRANT_ARGS[@]+"${GATEWAY_GRANT_ARGS[@]}"} \
+    "$CONTAINER_NAME" "${GRANT_HOSTS[@]}" 2>&1 {GATEWAY_LOCK_FD}>&-)"; then
+    echo "Error: the SSH gateway did not grant ${GRANT_HOSTS[*]}:" >&2
+    printf '%s\n' "$GATEWAY_OUT" >&2
+    exit 1
+  fi
+  # Only this agent's own socket directory, read-only: connecting to a unix
+  # socket works on a read-only mount. Nothing tells the agent which hosts it
+  # has: the ssh_config there makes plain ssh work.
+  EXTRA_MOUNTS+=("-v" "$SSH_RUNTIME_DIR/agents/$GATEWAY_AGENT_ID:/run/ac-ssh:ro")
 fi
 
 CONFIG_HOME="$(_config_home)"
@@ -2642,7 +2747,7 @@ if [[ "$TOOL" == "claude" ]] && ! $CLAUDE_HAS_CREDENTIALS; then
     rm -f "$pending"
   }
   rm -f "$WORKDIR/$CLAUDE_TOKEN_PENDING_REL"
-  trap _save_pending_claude_token EXIT
+  _on_exit _save_pending_claude_token
 fi
 
 if [[ "$TOOL" == "opencode" ]] && ! $OPENCODE_HAS_PROVIDER; then
@@ -2743,7 +2848,16 @@ if [[ "$ENGINE" == podman ]]; then
     ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} \
     "$IMAGE" \
     -c \
-    'mkdir -p /home/user/.config/opencode
+    '# --host: check that ssh really goes through the gateway, rather than
+     # leaving the agent with "Could not resolve hostname" and no clue.
+     if [ -f /run/ac-ssh/ssh_config ]; then
+       _ac_host=$(sed -n "s/^Host \\([^ ]*\\).*/\\1/p" /run/ac-ssh/ssh_config | head -n 1)
+       if ! command -v ssh >/dev/null 2>&1 || ! ssh -G "$_ac_host" 2>/dev/null | grep -q "^proxycommand .*/run/ac-ssh/"; then
+         echo "agentcubicle: hosts were granted with --host, but ssh in this container does not go through the SSH gateway. Likely causes: an image built before the gateway existed (run agentcubicle setup --clear), a custom --img without openssh-client or without /etc/ssh/ssh_config.d/agentcubicle.conf, or a --mount over /etc/ssh, which hides the ssh_config.d of the image." >&2
+         exit 1
+       fi
+     fi
+     mkdir -p /home/user/.config/opencode
      if [ -n "$OPENCODE_REDACTED_B64" ]; then
        printf %s "$OPENCODE_REDACTED_B64" | base64 -d > "/home/user/.config/opencode/$OPENCODE_REDACTED_BASENAME"
      elif [ -f /home/user/.config-host/opencode/opencode.json ]; then
@@ -2800,6 +2914,17 @@ _run_engine ${RUN_TTY_ARGS[@]+"${RUN_TTY_ARGS[@]}"} ${RUN_RM_ARGS[@]+"${RUN_RM_A
   -c \
   'groupmod -g $HOST_GID user
    usermod -u $HOST_UID user
+   # --host: check that ssh really goes through the gateway, rather than
+   # leaving the agent with "Could not resolve hostname" and no clue. As
+   # user, now renumbered to own the gateway files: ssh refuses an included
+   # config file that belongs to neither root nor the user running it.
+   if [ -f /run/ac-ssh/ssh_config ]; then
+     _ac_host=$(sed -n "s/^Host \\([^ ]*\\).*/\\1/p" /run/ac-ssh/ssh_config | head -n 1)
+     if ! command -v ssh >/dev/null 2>&1 || ! su -s /bin/sh -c "ssh -G $_ac_host" user 2>/dev/null | grep -q "^proxycommand .*/run/ac-ssh/"; then
+       echo "agentcubicle: hosts were granted with --host, but ssh in this container does not go through the SSH gateway. Likely causes: an image built before the gateway existed (run agentcubicle setup --clear), a custom --img without openssh-client or without /etc/ssh/ssh_config.d/agentcubicle.conf, or a --mount over /etc/ssh, which hides the ssh_config.d of the image." >&2
+       exit 1
+     fi
+   fi
    mkdir -p /home/user/.config/opencode
    if [ -n "$OPENCODE_REDACTED_B64" ]; then
      printf %s "$OPENCODE_REDACTED_B64" | base64 -d > "/home/user/.config/opencode/$OPENCODE_REDACTED_BASENAME"

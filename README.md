@@ -20,6 +20,7 @@ I'm sharing the result in case it's useful to anyone, but I don't make any promi
 - Tool auto-updates are disabled inside the container: an update cannot outlive a container that is removed on exit, and the restart it asks for cannot happen. Tool versions come from the image and are refreshed by rebuilding it.
 - Minimal mounts: project dir (rw, or ro with `--readonly` while `.agentcubicle/` stays rw), plus tool config read-only (`~/.config/opencode` for opencode; only `~/.claude/settings.json` for Claude, never the OAuth/credentials files).
 - Named shares: host directories you create once (`agentcubicle share create NAME`) and enable per container (`--share NAME` or `--share NAME:ro`), so two containers can exchange files without either seeing the other's project. `--share-dir PATH` mounts any host directory the same way for one session, read-only by default (for example, part of another agent's workspace).
+- SSH access to test machines without giving the agent a key: a separate gateway container holds the keys and relays the agent's `ssh`, `scp`, `sftp` and `rsync` only to the hosts you grant a run with `--host` (see [SSH access to test machines](#ssh-access-to-test-machines)).
 - Files you create come out owned by you on the host: under Docker via a root-phase UID/GID remap, under rootless Podman via `--userns=keep-id`.
 - Runs on Docker or rootless Podman. The engine is auto-detected (Podman preferred when both are installed); set `AGENTCUBICLE_ENGINE=docker` or `=podman` to override.
 - Auto-detected clipboard/display passthrough (Wayland socket or X11 `/tmp/.X11-unix` + `XAUTHORITY`). Works well for me with opencode's "selecting text copies it" behaviour. The Podman path is newer and less exercised here than the Docker one.
@@ -431,6 +432,7 @@ If no subcommand is given, a new container is started based on `agentcubicle` wi
 | `--mount P` | Extra mount, e.g. `--mount /etc/ssh:/etc/ssh:ro`. Repeatable.  |
 | `--share S` | Mount the named share `S` at `/shares/S`, read-write by default; `S:ro` mounts it read-only. The share must exist (`share create`). Repeatable. |
 | `--share-dir D` | Mount host directory `D` at `/shares/<basename of D>` for this session, **read-only by default**; `D:rw` mounts it read-write. Repeatable. |
+| `--host H` | Let the agent SSH into host `H`, defined in `~/.config/agentcubicle/ssh/hosts`, through the SSH gateway, without a key. Repeatable. See [SSH access to test machines](#ssh-access-to-test-machines). |
 | `--env E`   | Extra env var: `--env NAME=value`, or `--env NAME` to take the value from your environment (keeps it out of the process list, see below). Repeatable. |
 | `--keep-container` | Keep the container after the tool exits. Without it, the container is removed on exit. |
 | `--readonly` | Mount the project read-only, except `.agentcubicle/` (the agent's persistent memory and Claude Code state), which stays writable. The agent can therefore still edit its local rules, memory and `claude-home/settings.json` (hooks included), and those edits apply to later read-write sessions too. Mounts from `--share`, `--share-dir` and `--mount` keep their own mode. The agent is told through the first prompt and `AGENTCUBICLE_READONLY=1`. |
@@ -577,6 +579,29 @@ install-vm  root@[fd00::70]:2222   key=default hostkey=warn
   - `warn`, for machines reinstalled so often that `accept-new` would get in the way every time: a changed key is accepted and stored, but the agent is told (and asked to tell you if it did not reinstall the machine itself), and the audit log records it.
   - `off`: no check at all, and nothing said. It should almost never be needed, since `warn` covers frequent reinstalls while still reporting changes. Nothing tells the agent if an impostor answers, so what comes back from such a host cannot be trusted.
 - Changes apply to the next connection, without a restart, and connections open to a host whose line or key changed are closed. An invalid line only affects its own host: `gateway status` lists such lines.
+
+Then grant hosts to a run with `--host`:
+
+```sh
+agentcubicle claude --host xcp1 --host xcp-lab-01
+```
+
+The agent uses plain `ssh xcp1` (or the host's address, when no other granted host uses it and it is not the name of another host), `scp`, `sftp` and `rsync -e ssh`, as usual. It is not told which hosts it has: mention them, as with shares. A host not defined in `hosts` stops the run before it starts, and `--host` needs the gateway running: runs never start it.
+
+- Hosts are granted when the run starts, not while it runs. To add one, quit the tool and start it again with the extra `--host`; with Claude Code, `agentcubicle claude --host xcp1 --host xcp2 --continue` resumes the conversation (opencode starts a new one).
+- When the run ends, its grant is revoked and its open connections are closed. A `--keep-container` container started again later has no SSH access.
+- Port forwarding (`-L`, `-R`, `-D`, `-W`) and agent forwarding are always refused. `ssh -p` with a port other than the configured one fails with a message, and so does another user than the configured one (`ssh admin@xcp1`).
+- A host that was not granted has no entry, so `ssh xcp2` goes direct and fails with `Permission denied (publickey)`: there is no key in the container.
+- Only OpenSSH clients go through the gateway, since it works through `/etc/ssh/ssh_config`: libraries that ignore it (paramiko, libssh2, Go's `x/crypto/ssh`) do not.
+- Reusing a `--name` replaces the running container, as without `--host`; the new run then waits for the old one to release its grant.
+- It needs an image built with this feature (`setup --clear` for an older one, which a plain `setup` points out), and does not work with `--mount /etc/ssh:...`, which hides the image's `/etc/ssh/ssh_config.d`. The run stops with a message in both cases, as with a custom `--img` that lacks them.
+
+What a grant gives, and what it does not:
+
+- The gateway controls credentials, not network access: the agent's container already reaches every machine your host reaches; it only has no key.
+- A grant on a host where the agent gets a shell is durable. With root there, the agent can add a key of its own to `authorized_keys` and connect directly later, past the gateway and its audit log, until the machine is reinstalled or its `authorized_keys` checked. The gateway limits which hosts an agent can reach this way, not for how long.
+- Not having a key keeps the agent off other hosts only if granted hosts hold no credentials to them: from a shell on `xcp1`, the agent can use whatever `xcp1` holds (keys in `~/.ssh`, saved passwords). Root on one XCP-ng pool member controls the whole pool through XAPI, so granting one member grants the pool.
+- Pushing is not blocked: granting a host whose key can push to a git repository lets the agent push. Test machines are the intended use.
 
 Things to know:
 

@@ -246,6 +246,31 @@ forget() { sed -i "/^$1 /d" "$STATE/known_hosts"; }
 stop_target() { $ENGINE rm -f "$P-$1" >/dev/null 2>&1; }
 
 set_hosts() { printf '%s\n' "$@" >"$CFG/hosts"; }
+
+# acrun CMD [OPTIONS...]: a real agentcubicle run in the test project, with
+# AGENTCUBICLE_TEST_CMD running CMD in the agent container. Output in
+# $OUT/last.out and $OUT/last.err; the project is /home/user/project there.
+PROJ="$WORK/proj"
+mkdir -p "$PROJ"
+acrun() {
+  local cmd="$1"
+  shift
+  (cd "$PROJ" && AGENTCUBICLE_TEST_CMD="$cmd" timeout 180 "$AC" opencode --new-project "$@") \
+    >"$OUT/last.out" 2>"$OUT/last.err" </dev/null
+}
+# acrun_bg OUTFILE CMD [OPTIONS...]: the same in the background; $! is the
+# agentcubicle process itself.
+acrun_bg() {
+  local out="$1" cmd="$2"
+  shift 2
+  (cd "$PROJ" && AGENTCUBICLE_TEST_CMD="$cmd" exec "$AC" opencode --new-project "$@") \
+    >"$out" 2>&1 </dev/null &
+}
+has_grant() { [[ -e "$RUNDIR/grants/$(id_of "$1")" ]]; }
+no_grant() { ! has_grant "$1"; }
+# The grant comes before the engine client starts, and only the client keeps
+# the run's lock once the script is gone: wait for the container as well.
+ctr_running() { [[ -n "$($ENGINE ps -q --filter "name=^$1\$")" ]]; }
 last_audit() { tail -n "${1:-50}" "$STATE/gateway.log"; }
 gw_rss_kb() {  # largest VmRSS of a python process in the gateway, in kB
   $ENGINE exec "$GW" sh -c 'for s in /proc/[0-9]*/status; do grep -q "^Name:.*python" "$s" 2>/dev/null && grep VmRSS "$s"; done' \
@@ -656,6 +681,73 @@ check "lock files are never unlinked" test -e "$RUNDIR/locks/$(id_of "$S").lock"
 
 # --- Stop and restart ---------------------------------------------------------------
 
+# --- Runs with --host ------------------------------------------------------------------
+
+R1="ac-$P-run1"
+acrun 'ssh xcp1 hostname > /home/user/project/o1.txt; env > /home/user/project/env.txt' --name "$R1" --host xcp1
+check "a run with --host reaches the host with plain ssh" grep -qx ta "$PROJ/o1.txt"
+check "the agent is not told which hosts it has" bash -c "[[ -s '$PROJ/env.txt' ]] && ! grep -q xcp1 '$PROJ/env.txt'"
+check "the grant is revoked, and its directory removed, when the run ends" bash -c \
+  "grep -q '\"event\": \"grant\", \"container\": \"$R1\"' '$STATE/gateway.log' && [[ ! -e '$RUNDIR/grants/$(id_of "$R1")' && ! -e '$RUNDIR/agents/$(id_of "$R1")' ]] && grep -q '\"event\": \"revoke\", \"container\": \"$R1\"' '$STATE/gateway.log'"
+acrun 'ssh xcp1 hostname > /home/user/project/o2.txt; ssh vm2 hostname >> /home/user/project/o2.txt' --host xcp1 --host vm2
+check "--host is repeatable" bash -c "[[ \$(cat '$PROJ/o2.txt' | tr '\n' ' ') == 'ta tb ' ]]"
+acrun 'exit 7' --host xcp1
+check "the run's exit status is kept" test $? = 7
+rm -f "$PROJ/ran"
+acrun 'touch /home/user/project/ran' --name "ac-$P-unknown" --host nope
+check "an unknown host stops the run before it starts" bash -c \
+  "grep -q 'unknown host nope' '$OUT/last.err' && [[ ! -e '$PROJ/ran' ]] && [[ -z \$($ENGINE ps -aq --filter name=^ac-$P-unknown\$) ]]"
+acrun 'true' --host 'bad/name'
+check "an invalid --host value is refused" has "$OUT/last.err" "--host needs a host NAME"
+# (Built images do not keep their base as a local image with docker's BuildKit.)
+$ENGINE pull -q docker.io/library/alpine:3.22 >/dev/null 2>&1
+acrun 'touch /home/user/project/ran' --host xcp1 --img docker.io/library/alpine:3.22
+check "--host on an image without ssh stops with a hint" bash -c \
+  "grep -q 'ssh in this container does not go through the SSH gateway' '$OUT/last.err' && [[ ! -e '$PROJ/ran' ]]"
+if [[ -d /etc/ssh ]]; then
+  acrun 'touch /home/user/project/ran' --host xcp1 --mount /etc/ssh:/etc/ssh:ro
+  check "--host with --mount /etc/ssh:/etc/ssh:ro stops with a hint" bash -c \
+    "grep -q 'or a --mount over /etc/ssh' '$OUT/last.err' && [[ ! -e '$PROJ/ran' ]]"
+fi
+BUSY="ac-$P-busy"
+hold_lock "$BUSY"
+start=$SECONDS
+acrun 'true' --name "$BUSY" --host xcp1
+check "a run whose lock stays held past 10 s is refused" bash -c \
+  "grep -q 'another run named $BUSY is still using the gateway' '$OUT/last.err' && (( $SECONDS - $start >= 9 ))"
+release_lock "$BUSY"
+KEPT="ac-$P-keep2"
+acrun 'ssh xcp1 true' --name "$KEPT" --host xcp1 --keep-container
+check "a --keep-container run's grant is revoked, its directory emptied and kept" bash -c \
+  "grep -q '\"keep_dir\": true' '$STATE/gateway.log' && [[ ! -e '$RUNDIR/grants/$(id_of "$KEPT")' && -d '$RUNDIR/agents/$(id_of "$KEPT")' && -z \$(ls -A '$RUNDIR/agents/$(id_of "$KEPT")') ]]"
+"$ENGINE" start "$KEPT" >"$OUT/last.out" 2>"$OUT/last.err"
+check "the kept container can be started again (its mount source is there)" test $? = 0
+$ENGINE rm -f "$KEPT" >/dev/null 2>&1
+
+KILLED="ac-$P-killed"
+acrun_bg "$OUT/killed.out" 'sleep 6' --name "$KILLED" --host xcp1
+kpid=$!
+wait_until 30 has_grant "$KILLED"
+wait_until 30 ctr_running "$KILLED"
+kill -KILL "$kpid" 2>/dev/null
+wait "$kpid" 2>/dev/null
+sleep 1
+check "after SIGKILL of the run, the engine client keeps the grant while it runs" has_grant "$KILLED"
+wait_until 25 no_grant "$KILLED"
+check "once the client is gone, the sweep revokes the grant" bash -c \
+  "grep -q '\"event\": \"grant\", \"container\": \"$KILLED\"' '$STATE/gateway.log' && [[ ! -e '$RUNDIR/grants/$(id_of "$KILLED")' ]]"
+
+SAME="ac-$P-same"
+acrun_bg "$OUT/same1.out" 'sleep 60' --name "$SAME" --host xcp1
+s1pid=$!
+wait_until 30 has_grant "$SAME"
+wait_until 30 ctr_running "$SAME"
+acrun 'ssh vm2 hostname > /home/user/project/same.txt; ls /run/ac-ssh > /home/user/project/same-ls.txt' --name "$SAME" --host vm2
+wait "$s1pid" 2>/dev/null
+check "reusing a running run's --name replaces it, then gets its own grant" bash -c \
+  "grep -qx tb '$PROJ/same.txt' && grep -qx vm2.sock '$PROJ/same-ls.txt' && ! grep -q xcp1 '$PROJ/same-ls.txt'"
+check "and the second run's grant is gone once it ends" bash -c "[[ -s '$PROJ/same.txt' && ! -e '$RUNDIR/grants/$(id_of "$SAME")' ]]"
+
 # cleanup removes every exited ac- container of the user: only run it when
 # there is none but this run's.
 OTHERS="$($ENGINE ps -a --filter 'name=^ac-' --filter status=exited --format '{{.Names}}' | grep -v "^ac-$P-" || true)"
@@ -677,6 +769,26 @@ grant "$A" xcp1
 "$AC" gateway restart >"$OUT/last.out" 2>"$OUT/last.err"
 agent "$A" 'ssh xcp1 hostname'
 check "gateway restart keeps the grants of running agents" grep -qx ta "$OUT/last.out"
+rm -f "$PROJ/go" "$PROJ/r1.txt" "$PROJ/r2.txt" "$PROJ/r2.err"
+acrun_bg "$OUT/restart.out" 'ssh xcp1 hostname > /home/user/project/r1.txt; while [ ! -e /home/user/project/go ]; do sleep 0.2; done; ssh xcp1 hostname > /home/user/project/r2.txt' --host xcp1
+rpid=$!
+wait_until 60 test -s "$PROJ/r1.txt"
+"$AC" gateway restart >"$OUT/last.out" 2>"$OUT/last.err"
+touch "$PROJ/go"
+wait "$rpid"
+check "gateway restart with a real run going: it reconnects afterwards" grep -qx ta "$PROJ/r2.txt"
+rm -f "$PROJ/go"
+acrun_bg "$OUT/stopped.out" 'touch /home/user/project/ready; while [ ! -e /home/user/project/go ]; do sleep 0.2; done; ssh xcp1 true 2> /home/user/project/stopped.err' --host xcp1
+rpid=$!
+wait_until 60 test -e "$PROJ/ready"
+stop_gateway
+touch "$PROJ/go"
+wait "$rpid"
+check "gateway stop with a real run going: the agent is told it is not reachable" has "$PROJ/stopped.err" "agentcubicle: the SSH gateway is not reachable"
+check "a run that ends while the gateway is stopped only warns" has "$OUT/stopped.out" "could not revoke the SSH gateway's grant"
+acrun 'true' --host xcp1
+check "--host with the gateway stopped says to start it" has "$OUT/last.err" "start it with: agentcubicle gateway start"
+start_gateway
 R=ac-gone-eeeeeeee
 grant "$R" xcp1
 stop_gateway

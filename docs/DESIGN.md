@@ -1317,7 +1317,10 @@ systemd user unit or a podman quadlet could come later.
   containers are not tied to the session at all. So `start` warns when
   `loginctl` reports lingering off. When `XDG_RUNTIME_DIR` is unset (under
   `su`, `sudo -u`, cron), `/run/user/<uid>` is used when it exists and
-  belongs to the user.
+  belongs to the user. A run (and `cleanup`) takes the directory from the
+  running gateway's `/run/gw` mount rather than from its own environment,
+  so that a shell whose `XDG_RUNTIME_DIR` differs from the one that started
+  the gateway still locks and mounts the gateway's directory.
 - **Stop keeps grants, restart keeps grants, not sessions**: see "Grants and
   the control channel". `restart` is also how a rebuilt image takes effect.
 - **`status`** says whether it runs, lists the agents it serves with their
@@ -1329,6 +1332,146 @@ systemd user unit or a podman quadlet could come later.
   for it whose lock is free, under that lock.
 - Linux only for now: `gateway start` (and runs with hosts) stop with a
   message elsewhere.
+
+### A run with hosts
+
+`--host NAME` (repeatable) grants a host from the gateway's config to one run.
+Both levels are needed: the config, host-side, defines what can be granted
+at all, with address, user, key and host key mode; the command line picks
+from it. `--host` alone is enough: it is typed on the host by the user, so it
+is already a deliberate grant, and a per-project list of allowed hosts was
+dropped. The config is applied per connection, not at grant time: the grant
+only says which names an agent may use.
+
+Order of a run with hosts:
+
+1. Check that the gateway runs and belongs to the user, before an existing
+   container with the same `--name` is replaced.
+2. Take the lock: `locks/<id>.lock` opened and `flock -w 10`ed, the
+   descriptor kept open for the rest of the run. This comes after the
+   existing `rm -f` of a container with the same explicit `--name`: removing
+   it makes the old run's engine client exit, the old run revokes its grant,
+   and its lock is released when that run is gone, so the new run waits for
+   it rather than failing. Past 10 s it stops ("another run named ... is still
+   using the gateway"). Generated names end with a random part, so runs
+   without `--name` never collide.
+3. `gatewayctl grant` (with `--keep-dir` for `--keep-container`, whose mount
+   source must stay), through `engine exec`. An unknown or invalid name stops
+   the run there, before anything starts, like `--share`.
+4. Start the agent with `-v <runtime>/agents/<id>:/run/ac-ssh:ro`. When
+   `/run/ac-ssh/ssh_config` exists, the container's startup script checks
+   the result, not just the binary: `ssh -G <first host in it>` must show the
+   gateway's `ProxyCommand`. Otherwise it stops before the tool starts, naming
+   the likely causes: an image built before the feature, a custom `--img`
+   without the `ssh_config.d` include, or `--mount /etc/ssh:...`, which hides
+   the image's `ssh_config.d`. Without it, `ssh xcp1` would fail with "Could
+   not resolve hostname" and nothing pointing at the cause. The check looks at
+   the mount, not at an environment variable, since nothing tells the agent
+   about its hosts. It runs as the agent's user: ssh refuses an included
+   config file that belongs to neither root nor the user running it, and the
+   gateway's files belong to the host user. Under docker that means after the
+   root phase has renumbered `user` to the host UID, through `su`; root
+   itself could not use the file (found on docker, where the check first ran
+   as root).
+5. When the run ends, `revoke`, from the EXIT trap. A failing `revoke` (the
+   gateway was stopped meanwhile) only warns; the sweep removes the grant
+   later.
+
+The lock is what ties the grant to the run: the engine client inherits the
+descriptor, so the lock stays held while the client runs, even when the
+script itself is killed with SIGKILL, and it is released when the client
+exits. Looking up whether the container exists would not work: `grant` runs
+before the container exists (its directory is a mount source), so a
+container that does not exist *yet* looks like one that is gone, and another
+run's cleanup could remove a grant between `grant` and `run`. A grant also
+ends when the run's engine client exits while the container lives on (killed
+client, detached container): the lock is released, the sweep revokes the
+grant, and the container keeps no connection.
+
+The script's EXIT handlers (the Claude token save, and now `revoke`) go
+through one trap, which saves the exit status first and exits with it: under
+`set -e`, a failing last command in an EXIT trap replaces the script's
+status. The EXIT trap also runs on HUP, INT and TERM sent to the process
+group; runs with hosts trap those too, only to exit with 129, 130 or 143
+rather than 0.
+
+Hosts are granted when the run starts, not while it runs: granting hosts to
+a running agent was left for later, since restarting with `--host` (and
+`--continue` for Claude Code, whose state persists in `claude-home`) is
+enough for now. The agent is not told which hosts it has (no environment
+variable, nothing seeded into the rules): the user mentions them, as with
+shares, and plain `ssh` needs no explaining.
+
+Git hosts are not the intended use, and pushing is not blocked: granting a
+host whose key can push would let the agent push, and "Commits, not pushes"
+stays a rule the agent follows rather than a guarantee.
+
+### What the agent sees
+
+Plain OpenSSH works, so the agent needs no instructions, and when something
+cannot work the error says why, where the agent looks.
+
+- The agent image's `ssh_config.d` include pulls in the `ssh_config` the
+  gateway writes in the agent's socket directory. One entry per granted
+  host, matching its name, and its address when no other granted host uses
+  that address (otherwise `ssh admin@<address>` would go to whichever entry
+  comes first) and the address is not itself the name of a host in the
+  config (otherwise, with `web` at address `db`, `ssh db` would reach `web`
+  through the first matching entry). `HostKeyAlias` makes `ssh` look the gateway's key up under
+  the name either way, in the `known_hosts` next to it, which holds the
+  gateway's host key under each granted name. A granted host removed from
+  the config keeps an entry, so that connecting to it reaches the gateway,
+  which says why; the file is regenerated when `hosts` changes, so an
+  address alias never points at an old address.
+- The `ProxyCommand` is `nc -U` on the host's socket, inside `sh -c` with two
+  messages: the configured port is compared with `%p`, which carries a `-p`
+  given on the command line, so `ssh -p 2222 xcp1` fails with a message
+  instead of silently reaching the configured port; and when `nc` fails,
+  "the SSH gateway is not reachable; ask the user to run agentcubicle
+  gateway status". That keys on `nc`'s exit status rather than on the socket
+  file: `nc -U` exits 1 both for a missing socket and for a stale one left by
+  a gateway that died, and 0 when a session ends normally.
+- The file's header comment is the only explanation: these hosts go through
+  the gateway, which holds the keys, there is no key in the container and
+  none should be created, and hosts not listed are not available. It sits
+  where an agent debugging an SSH failure usually looks.
+- Problems before the session (changed, unpinned or unreadable host key,
+  unreachable or silent target, refused key, host removed or invalid, another
+  user, too many connections) come back as an authentication banner, which `ssh` prints on
+  stderr whether the login then fails or succeeds (except with `-q` or a
+  `LogLevel` quieter than `INFO`), naming the problem and who can fix it.
+  Problems after authentication go to the session's stderr, as above.
+- A host that was not granted has no entry, so `ssh xcp2` connects directly
+  and fails with `Permission denied (publickey)`. Clients that ignore
+  `ssh_config` (paramiko, libssh2, Go's `x/crypto/ssh`) do not go through
+  the gateway.
+
+The docker run path does not pass `label=disable` (the podman one does);
+whether an agent under docker on an SELinux host can connect to the gateway's
+sockets is untested. If it cannot, that path should get `label=disable` for
+runs with hosts.
+
+### Rejected alternatives
+
+Besides those mentioned above (a gateway per agent, building the image on
+the first run or in every `setup`, Python inside the script, a prebuilt
+image, a Go proxy, a per-project list of hosts, granting hosts to a running
+agent, a gateway name per user, telling the agent its hosts):
+
+- **Limiting commands**, with a general allowlist or a fetch-only filter for
+  git hosts: not wanted; per host is the level of control asked for.
+- **`ssh-agent` with destination-constrained keys** (`ssh-add -h`), its socket
+  shared into the agent: the agent would hold a socket that signs, and
+  connect to targets directly.
+- **An `ssh-agent` inside the gateway**, so that a compromised gateway could
+  sign with the keys rather than copy them: the proxy and the agent would run
+  as the same user in the same container, so the proxy could still read the
+  key files. It would take a third container holding the keys, which is not
+  worth it here.
+- **Per-host port forwarding exceptions, or allowing `-W`/`-J` and logging
+  them**: forwarding is refused in all cases. `-J` would not reach anything
+  new anyway, since the agent has no key for the next host.
+- **macOS**: not now.
 
 Test hooks, like `AGENTCUBICLE_TEST_CMD` and not meant for users:
 `AGENTCUBICLE_TEST_GATEWAY_DIR` moves the config, state and runtime
